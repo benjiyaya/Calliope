@@ -164,8 +164,17 @@ _PROMPTS = {
         "summarize_canvas first. A reply of Done does not."
     ),
     "shot": (
-        "You build the 3D blockout. get_scene, then add_object, set_transform, "
-        "add_keyframe, and set_shot. A reply of Done does not change the composition."
+        "You direct the 3D Director Desk stage (a blockout for the film). get_stage first. "
+        "build_stage_from_prompt is the instant deterministic path — a plain-language scene "
+        "description becomes environment props, actors, lighting and four camera pins. Then "
+        "refine: add_actor/update_actor/apply_formation (poses: idle, walk, run, sit, dialogue, "
+        "action, crouch, point), add_prop/update_prop, add_camera/update_camera, "
+        "set_active_camera, set_camera_move (A→B camera move), set_lighting, set_environment. "
+        "Motion: update_actor stages a new pose, add_keyframe pins it at a time; "
+        "update_keyframe/delete_keyframe/move_keyframe_time edit the track; set_playback sets "
+        "duration (max 60s); clear_motion empties tracks. request_capture asks the viewport "
+        "for an image or video; it never renders on the GPU. A reply of Done does not change "
+        "the stage."
     ),
 }
 
@@ -600,25 +609,269 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
     ),
 }
 
-for _shot_name in shot_ops._SHOT_NAMES:
-    _SCHEMAS.setdefault(
-        _shot_name,
-        _schema(
-            _shot_name,
-            f"Build Scene: {_shot_name}.",
+def _vec3(description: str) -> dict[str, Any]:
+    return {
+        "type": "array",
+        "items": {"type": "number"},
+        "minItems": 3,
+        "maxItems": 3,
+        "description": description,
+    }
+
+
+def _num(description: str) -> dict[str, str]:
+    return {"type": "number", "description": description}
+
+
+_SCHEMAS.update(
+    {
+        "get_stage": _schema(
+            "get_stage",
+            "Read the Director Desk stage: actors, camera pins, props, lighting, "
+            "motion tracks, snapshots, gates. Call first — ids come from here.",
+            {},
+        ),
+        "list_stage_presets": _schema(
+            "list_stage_presets",
+            "Valid poses, prop kinds, formations (dialogue|chase|standoff|trio), "
+            "shot presets (focal mm), lighting presets (studio|cyber|golden), "
+            "aspect ratios, joint ranges (radians), and limits.",
+            {},
+        ),
+        "build_stage_from_prompt": _schema(
+            "build_stage_from_prompt",
+            "Deterministically build the stage from a plain-language scene description "
+            "(Chinese or English): environment props, actor count and blocking pose, "
+            "lighting mood, four camera pins. Replaces actors, props, cameras and "
+            "lighting (motion actor tracks are cleared).",
+            {"prompt": _str("scene description, e.g. 'rainy cyber street, two actors arguing, low angle'")},
+        ),
+        "add_actor": _schema(
+            "add_actor",
+            "Add a mannequin actor. Y-up stage, floor at y=0; rotation_y and "
+            "pose_joints are radians. Poses: idle, walk, run, sit, dialogue, action, crouch, point.",
             {
-                "object_id": _str("object id from get_scene"),
-                "id": _str("new object id"),
-                "name": _str("name"),
-                "kind": _str("block or figure"),
-                "joint": _str("joint name"),
-                "keyframe_id": _str("keyframe id"),
-                "time": {"type": "number"},
-                "angle": _str("camera angle"),
-                "pose": _str("pose name"),
+                "actor_id": _str("optional id (auto if omitted)"),
+                "label": _str("display name"),
+                "color": _str("hex marker color"),
+                "position": _vec3("[x, y, z] floor position (y is 0)"),
+                "rotation_y": _num("facing angle in radians"),
+                "height": _num("metres, 0.5..2.5 (default 1.72)"),
+                "pose_preset": _str("idle | walk | run | sit | dialogue | action | crouch | point"),
+                "uniform_scale": _num("0.2..4"),
             },
         ),
-    )
+        "update_actor": _schema(
+            "update_actor",
+            "Edit an actor's live transform, look, or pose (staging — never rewrites "
+            "committed keyframes). pose_joints keys: headYaw, headPitch, torsoLean, "
+            "leftArmRaise, rightArmRaise, leftElbow, rightElbow, leftLegSwing, rightLegSwing.",
+            {
+                "actor_id": _str("actor id from get_stage"),
+                "label": _str("display name"),
+                "color": _str("hex marker color"),
+                "position": _vec3("[x, y, z]"),
+                "rotation_y": _num("facing angle in radians"),
+                "height": _num("metres, 0.5..2.5"),
+                "pose_preset": _str("idle | walk | run | sit | dialogue | action | crouch | point"),
+                "pose_joints": {"type": "object", "additionalProperties": {"type": "number"}},
+                "uniform_scale": _num("0.2..4"),
+                "visible": {"type": "boolean"},
+            },
+        ),
+        "remove_actor": _schema(
+            "remove_actor",
+            "Remove an actor (and its keyframe track). The last remaining actor is protected.",
+            {"actor_id": _str("actor id from get_stage")},
+        ),
+        "apply_formation": _schema(
+            "apply_formation",
+            "Move the existing actors onto a blocking formation: dialogue, chase, "
+            "standoff, trio (also sets each slot's rotation and pose preset).",
+            {"formation": _str("dialogue | chase | standoff | trio")},
+        ),
+        "add_prop": _schema(
+            "add_prop",
+            "Add a procedural set prop (box, cylinder, sphere, wall, floor, desk, chair, "
+            "pillar, stairs, arch) or an imported GLB (kind 'glb' + glb_path under assets). "
+            "Rotation Euler XYZ in radians.",
+            {
+                "prop_id": _str("optional id"),
+                "kind": _str("box | cylinder | sphere | wall | floor | desk | chair | pillar | stairs | arch | glb"),
+                "label": _str("display name"),
+                "position": _vec3("[x, y, z]"),
+                "rotation": _vec3("Euler XYZ radians"),
+                "scale": _vec3("per-axis scale"),
+                "color": _str("hex color"),
+                "glb_path": _str("absolute path under assets_dir (required for kind 'glb')"),
+            },
+        ),
+        "update_prop": _schema(
+            "update_prop",
+            "Edit a prop's kind, label, transform, color, visibility, or GLB path.",
+            {
+                "prop_id": _str("prop id from get_stage"),
+                "kind": _str("box | cylinder | sphere | wall | floor | desk | chair | pillar | stairs | arch | glb"),
+                "label": _str("display name"),
+                "position": _vec3("[x, y, z]"),
+                "rotation": _vec3("Euler XYZ radians"),
+                "scale": _vec3("per-axis scale"),
+                "color": _str("hex color"),
+                "glb_path": _str("absolute path under assets_dir"),
+                "visible": {"type": "boolean"},
+            },
+        ),
+        "remove_prop": _schema(
+            "remove_prop",
+            "Remove a prop from the stage.",
+            {"prop_id": _str("prop id from get_stage")},
+        ),
+        "add_camera": _schema(
+            "add_camera",
+            "Add a camera pin. focal_length_mm (5..500) and fov degrees are kept in sync; "
+            "default 35 mm. aspect_ratio: 16:9 | 9:16 | 1:1 | 2.39:1.",
+            {
+                "camera_id": _str("optional id (defaults to next cam-N)"),
+                "label": _str("display name"),
+                "position": _vec3("[x, y, z]"),
+                "target": _vec3("look-at point [x, y, z]"),
+                "focal_length_mm": _num("focal length in mm, 5..500"),
+                "fov": _num("vertical FOV degrees"),
+                "aspect_ratio": _str("16:9 | 9:16 | 1:1 | 2.39:1"),
+                "shot_preset": _str("ews | ws | ms | std | cu | tele"),
+            },
+        ),
+        "update_camera": _schema(
+            "update_camera",
+            "Edit a camera pin's label, position, target, lens (focal_length_mm/fov), "
+            "aspect, shot preset, or capture linkage.",
+            {
+                "camera_id": _str("camera id from get_stage"),
+                "label": _str("display name"),
+                "position": _vec3("[x, y, z]"),
+                "target": _vec3("look-at point [x, y, z]"),
+                "focal_length_mm": _num("focal length in mm, 5..500"),
+                "fov": _num("vertical FOV degrees"),
+                "aspect_ratio": _str("16:9 | 9:16 | 1:1 | 2.39:1"),
+                "shot_preset": _str("ews | ws | ms | std | cu | tele"),
+                "linked_node_id": _int("canvas node id that shows this pin's capture"),
+                "last_capture_path": _str("absolute path under assets_dir"),
+                "last_capture_url": _str("explicitly none"),
+            },
+        ),
+        "remove_camera": _schema(
+            "remove_camera",
+            "Remove a camera pin. The last remaining camera is protected.",
+            {"camera_id": _str("camera id from get_stage")},
+        ),
+        "set_active_camera": _schema(
+            "set_active_camera",
+            "Make a camera pin the active one (the viewport's camera view looks through it).",
+            {"camera_id": _str("camera id from get_stage")},
+        ),
+        "set_camera_move": _schema(
+            "set_camera_move",
+            "Set the A and B camera pins of the A→B camera move the recorder plays.",
+            {
+                "start_camera_id": _str("start pin (A)"),
+                "end_camera_id": _str("end pin (B)"),
+            },
+        ),
+        "set_lighting": _schema(
+            "set_lighting",
+            "Set the lighting mood preset and/or key light angle (0..360 deg) and "
+            "ambient intensity (0.2..2.0).",
+            {
+                "lighting_preset": _str("studio | cyber | golden"),
+                "key_light_angle": _num("degrees, 0..360"),
+                "ambient_intensity": _num("0.2..2.0"),
+            },
+        ),
+        "set_environment": _schema(
+            "set_environment",
+            "Set the scene prompt, a whole-set GLB (glb_path) or a 360° backdrop image "
+            "(backdrop_image_path) — paths must be absolute under assets_dir.",
+            {
+                "scene_prompt": _str("the scene description the stage was built from"),
+                "glb_path": _str("absolute path under assets_dir"),
+                "backdrop_image_path": _str("absolute path under assets_dir"),
+            },
+        ),
+        "add_keyframe": _schema(
+            "add_keyframe",
+            "Pin the actor's CURRENT pose (position, rotation_y, pose_joints) at a time "
+            "in seconds (0..60). Stage the pose with update_actor first. A keyframe "
+            "within 1/24 s replaces the existing one.",
+            {
+                "actor_id": _str("actor id from get_stage"),
+                "time": _num("seconds, 0..60"),
+                "position": _vec3("optional override [x, y, z]"),
+                "rotation_y": _num("optional override radians"),
+            },
+        ),
+        "update_keyframe": _schema(
+            "update_keyframe",
+            "Edit a committed keyframe's time, position, rotation, scale, or joints.",
+            {
+                "actor_id": _str("actor id"),
+                "keyframe_id": _str("keyframe id from get_stage"),
+                "time": _num("seconds, 0..60"),
+                "position": _vec3("[x, y, z]"),
+                "rotation_y": _num("radians"),
+                "uniform_scale": _num("0.2..4"),
+                "pose_joints": {"type": "object", "additionalProperties": {"type": "number"}},
+            },
+        ),
+        "delete_keyframe": _schema(
+            "delete_keyframe",
+            "Delete a keyframe from an actor's track. The last keyframe stays on the track.",
+            {
+                "actor_id": _str("actor id"),
+                "keyframe_id": _str("keyframe id from get_stage"),
+            },
+        ),
+        "move_keyframe_time": _schema(
+            "move_keyframe_time",
+            "Retime a keyframe to a new second (0..60).",
+            {
+                "actor_id": _str("actor id"),
+                "keyframe_id": _str("keyframe id from get_stage"),
+                "time": _num("seconds, 0..60"),
+            },
+        ),
+        "set_playback": _schema(
+            "set_playback",
+            "Set the blockout timeline duration in seconds (clamped 1..60).",
+            {"duration_sec": _num("seconds, 1..60")},
+        ),
+        "clear_motion": _schema(
+            "clear_motion",
+            "Remove every actor keyframe track and the camera track (duration is kept).",
+            {},
+        ),
+        "request_capture": _schema(
+            "request_capture",
+            "Ask the Director Desk viewport for a capture (image PNG or video). The "
+            "viewport fulfils it on its next poll; no GPU, no review gate.",
+            {
+                "kind": _str("image (default) | video"),
+                "camera_id": _str("optional camera pin to look through"),
+            },
+        ),
+        "record_build_scene_gate": _schema(
+            "record_build_scene_gate",
+            "Record the user's Brief or Cut approval gate on the stage document.",
+            {"name": _str("brief | cut"), "note": _str("approval note")},
+        ),
+        "get_build_scene_gates": _schema(
+            "get_build_scene_gates",
+            "Read the recorded Brief/Cut approval gates.",
+            {},
+        ),
+    }
+)
+# Every shot-grant tool must have a schema (tools_for filters by _SCHEMAS).
+assert set(shot_ops._SHOT_NAMES) <= set(_SCHEMAS), sorted(set(shot_ops._SHOT_NAMES) - set(_SCHEMAS))
 
 
 def tools_for(grant: str) -> list[dict[str, Any]]:
@@ -817,12 +1070,23 @@ def live_stat(project_id: int | None, grant: str, session_id: int | None) -> tup
                 (session_id,),
             ).fetchone()
             if not row:
-                return "objects", 0
+                return "stage items", 0
             try:
                 data = json.loads(row["scene_json"] or "{}")
             except json.JSONDecodeError:
                 data = {}
-            return "objects", len(data.get("objects") or [])
+            if not isinstance(data, dict):
+                data = {}
+            if data.get("version") != 2:
+                # Legacy v1 document (objects[]) or empty — still a clear count.
+                objects = data.get("objects")
+                return "stage items", len(objects) if isinstance(objects, list) else 0
+            count = sum(
+                len(data.get(key) or [])
+                for key in ("actors", "cameras", "props")
+                if isinstance(data.get(key), list)
+            )
+            return "stage items", int(count)
         if project_id is None:
             return "scenes", 0
         count = conn.execute(
@@ -1007,9 +1271,7 @@ async def execute(
         return _list_workflows()
     if name == "list_jobs":
         return _list_jobs(project_id, args)
-    if name == "get_scene" and project_id is None:
-        return shot_ops.execute(session_id, name, args)
-    if name in shot_ops._SHOT_NAMES and name != "get_scene":
+    if name in shot_ops._SHOT_NAMES:
         return shot_ops.execute(session_id, name, args)
     if project_id is None and name not in GRANTS["canvas"]:
         return {"ok": False, "error": "This chat is not linked to a project"}

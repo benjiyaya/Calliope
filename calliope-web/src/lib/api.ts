@@ -597,7 +597,7 @@ export const timelineApi = {
 
 export type PlaygroundAttachTarget = 'character_sheet' | 'location' | 'item' | 'scene';
 
-export type UploadKind = 'image' | 'video' | 'audio' | 'document';
+export type UploadKind = 'image' | 'video' | 'audio' | 'document' | 'model';
 
 export interface PlaygroundUpload {
 	ok: boolean;
@@ -897,7 +897,7 @@ export const canvasApi = {
 	createNode: (
 		canvasId: number,
 		payload: {
-			type: 'workflow' | 'image' | 'video';
+			type: 'workflow' | 'image' | 'video' | 'entity';
 			title?: string;
 			x?: number;
 			y?: number;
@@ -906,6 +906,8 @@ export const canvasApi = {
 			job_id?: number;
 			status?: string;
 			input_values_json?: string;
+			entity_type?: string;
+			entity_id?: number;
 		},
 	) =>
 		api<CanvasNode>(`/api/canvas/${canvasId}/nodes`, {

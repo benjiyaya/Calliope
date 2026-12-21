@@ -27,6 +27,7 @@
 	import WorkflowNode from '$lib/canvas/WorkflowNode.svelte';
 	import type { ComposerReference } from '$lib/canvas/NodeComposer.svelte';
 	import ArtifactNodeComp from '$lib/canvas/ArtifactNode.svelte';
+	import StageNode from '$lib/canvas/StageNode.svelte';
 	import { clipPresentation, currentClipPaths, storyEdges } from '$lib/canvas/storyEdges';
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import { t } from '$lib/i18n.svelte';
@@ -137,6 +138,7 @@
 		image: ArtifactNodeComp,
 		video: ArtifactNodeComp,
 		workflow: WorkflowNode,
+		stage: StageNode,
 	};
 
 	// $state.raw: Svelte Flow v1 treats node arrays as immutable — it mutates
@@ -340,6 +342,25 @@
 
 	let addWorkflowId = $state<string>('');
 	let addBusy = $state(false);
+	// Bumped on shot.* SSE so the canvas "3D Stage" card refreshes its capture.
+	let stageSignal = $state(0);
+
+	async function addStageNode() {
+		if (addBusy) return;
+		addBusy = true;
+		try {
+			await canvasApi.createNode(canvasId, {
+				type: 'entity',
+				entity_type: 'stage',
+				title: '3D Stage',
+			});
+			await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : t('stage.canvas.createFailed'));
+		} finally {
+			addBusy = false;
+		}
+	}
 
 	async function addWorkflowNode() {
 		const wid = Number(addWorkflowId);
@@ -415,6 +436,26 @@
 					n.entity_type === 'clip' && n.entity_id != null
 						? clipPresentation(scenes, n.entity_id)
 						: null;
+				if (n.type === 'entity' && n.entity_type === 'stage') {
+					const compId = n.entity_id;
+					return {
+						id: `cn-${n.id}`,
+						type: 'stage' as const,
+						position: { x: n.x, y: n.y },
+						data: {
+							canvasNodeId: n.id,
+							compositionId: compId,
+							title: n.title ?? '3D Stage',
+							signal: stageSignal,
+							onOpen: () =>
+								compId != null ? void goto(`/build-scene?composition=${compId}`) : undefined,
+							onSync: () =>
+								compId != null ? void goto(`/build-scene?composition=${compId}&action=sync`) : undefined,
+							onRecord: () =>
+								compId != null ? void goto(`/build-scene?composition=${compId}&action=record`) : undefined,
+						},
+					};
+				}
 				if (n.type === 'workflow') {
 					const workflowName =
 						($workflowsQuery.data ?? []).find((w) => w.id === n.workflow_id)?.name ??
@@ -1162,6 +1203,9 @@
 					client.invalidateQueries({ queryKey: ['canvas', canvasId] });
 				}
 				return;
+			} else if (ev.type === 'shot.capture.saved' || ev.type === 'shot.updated') {
+				stageSignal += 1;
+				return;
 			} else if (agentRuntime.handleAgentEvent(ev)) {
 				return;
 			} else if (
@@ -1515,6 +1559,16 @@ title={running
 								title={t('canvas.addWorkflowTitle')}
 							>
 								＋
+							</button>
+							<button
+								type="button"
+								class="add-stage-btn"
+								disabled={addBusy}
+								onclick={() => void addStageNode()}
+								title={t('canvas.addStage')}
+								data-testid="canvas-add-stage"
+							>
+								{t('canvas.addStage')}
 							</button>
 						</div>
 					</Panel>
@@ -2052,6 +2106,26 @@ title={running
 		display: flex;
 		gap: 6px;
 		align-items: center;
+	}
+	.add-stage-btn {
+		height: 30px;
+		padding: 0 10px;
+		border-radius: 8px;
+		border: 1px dashed var(--border);
+		background: transparent;
+		color: var(--text-secondary);
+		font-size: 12px;
+		font-weight: 600;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.add-stage-btn:hover:not(:disabled) {
+		color: var(--text-primary);
+		border-color: var(--accent);
+	}
+	.add-stage-btn:disabled {
+		opacity: 0.5;
+		cursor: default;
 	}
 	.add-workflow select {
 		max-width: 220px;

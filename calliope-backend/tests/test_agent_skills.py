@@ -24,7 +24,7 @@ def db(tmp_path, monkeypatch):
 def test_builtin_skills_are_listed(db):
     names = {row["name"] for row in skills_store.list_skills()}
     assert "h3-video-prompt-enhancer" in names
-    assert "shot-composer-blockout" in names
+    assert "director-desk" in names
 
 
 def test_no_seeding_into_data_dir(db):

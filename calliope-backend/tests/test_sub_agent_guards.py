@@ -76,7 +76,7 @@ def test_system_tools_in_chat_grants_not_shot():
 
 def test_grant_boundaries():
     assert "add_beat" not in GRANTS["script"]
-    assert "add_object" not in GRANTS["script"]
+    assert "add_actor" not in GRANTS["script"]
     assert "enqueue_video_jobs" not in GRANTS["script"]
     assert "add_scene" not in GRANTS["render"]
     assert "enqueue_video_jobs" in GRANTS["render"]

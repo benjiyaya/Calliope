@@ -18,7 +18,7 @@
 	import { scriptCuesFromScenes } from '$lib/editor/scriptCues';
 	import { t } from '$lib/i18n.svelte';
 	import { toast } from '$lib/toast';
-	import { shotApi } from '$lib/shot/api';
+	import { stageApi } from '$lib/stage/api';
 
 	interface Props {
 		projectId: number;
@@ -70,8 +70,8 @@
 	const capturesQuery = createQuery({
 		queryKey: ['shot-captures-all'],
 		queryFn: async () => {
-			const comps = await shotApi.listCompositions();
-			const pages = await Promise.all(comps.map((c) => shotApi.listCaptures(c.id)));
+			const comps = await stageApi.listCompositions();
+			const pages = await Promise.all(comps.map((c) => stageApi.listCaptures(c.id)));
 			return pages.flatMap((caps) => caps);
 		},
 	});
@@ -123,7 +123,7 @@
 		try {
 			for (const file of Array.from(files)) {
 				const res = await playgroundApi.upload(file);
-				if (res.kind === 'document') continue;
+				if (res.kind === 'document' || res.kind === 'model') continue;
 				await editor.addMedia({
 					id: `upload-${res.path}`,
 					label: res.name,

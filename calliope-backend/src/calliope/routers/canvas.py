@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 
 from calliope.comfyui.parser import parse_dynamic_inputs
 from calliope.config import settings
@@ -22,6 +22,7 @@ from calliope.db import get_db, row_to_dict
 from calliope.events.bus import event_bus
 from calliope.queue.manager import queue_manager
 from calliope.routers.playground import PLAYGROUND_STATUS, ensure_playground_project
+from calliope.stage.defaults import blank_stage
 
 router = APIRouter()
 
@@ -33,6 +34,9 @@ ENTITY_COLUMNS = {
     # each clip card on the right of that gap, scenes keep their column.
     "clip": 1000,
     "scene": 1280,
+    # Director Desk cards (entity_type='stage', never auto-seeded) sit left of
+    # the crafted cast columns.
+    "stage": -260,
 }
 # Entity cards are ~190px tall (header + 132px media). 120px rows made them
 # stack on top of each other (the "nodes stacking on one another" bug).
@@ -143,7 +147,7 @@ class NodePatch(BaseModel):
 
 
 class NodeCreate(BaseModel):
-    type: str  # 'workflow' | artifact ('image'/'video'); entity nodes auto-seed
+    type: str  # 'workflow' | artifact ('image'/'video') | 'entity' (stage only)
     title: str | None = None
     # Omit x/y to let the backend place the node (artifact gallery slot).
     x: float | None = None
@@ -155,15 +159,28 @@ class NodeCreate(BaseModel):
     job_id: int | None = None
     status: str = "idle"
     input_values_json: str = "{}"
+    # A "3D Stage" card: type='entity', entity_type='stage'; the backend binds
+    # (or creates) the canvas's stage composition and stamps entity_id.
+    entity_type: str | None = None
+    entity_id: int | None = None
 
     @field_validator("type")
     @classmethod
     def _type_allowed(cls, v: str) -> str:
         # 'image'/'video' = artifact nodes (generated media); entity nodes are
-        # auto-seeded only. Matches the canvas_node CHECK constraint.
-        if v not in ("workflow", "image", "video"):
-            raise ValueError("type must be 'workflow', 'image', or 'video'")
+        # auto-seeded, except the Director Desk 'stage' card. Matches the
+        # canvas_node CHECK constraint.
+        if v not in ("workflow", "image", "video", "entity"):
+            raise ValueError("type must be 'workflow', 'image', 'video', or 'entity'")
         return v
+
+    @model_validator(mode="after")
+    def _entity_scope(self) -> NodeCreate:
+        if self.type == "entity" and self.entity_type != "stage":
+            raise ValueError("entity nodes can only be created for entity_type 'stage'")
+        if self.entity_type == "stage" and self.type != "entity":
+            raise ValueError("entity_type 'stage' requires type 'entity'")
+        return self
 
     @field_validator("title")
     @classmethod
@@ -849,6 +866,22 @@ def _edge_source_media(conn: sqlite3.Connection, canvas_id: int, src_node_id: in
     if node["type"] != "entity" or node["entity_id"] is None:
         return None
     entity_type = node["entity_type"]
+    if entity_type == "stage":
+        # A Director Desk stage card feeds its latest captured snapshot.
+        comp = conn.execute(
+            "SELECT scene_json FROM shot_composition WHERE id = ?", (int(node["entity_id"]),)
+        ).fetchone()
+        if comp is None:
+            return None
+        try:
+            scene = json.loads(comp["scene_json"] or "{}")
+        except json.JSONDecodeError:
+            return None
+        snaps = scene.get("snapshots") if isinstance(scene, dict) else None
+        if isinstance(snaps, list) and snaps and isinstance(snaps[0], dict):
+            path = snaps[0].get("assetPath")
+            return str(path) if path else None
+        return None
     table = {
         "character": "characters",
         "location": "locations",
@@ -955,6 +988,15 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
             # Register the path under the canvas's owning scope so folder-move
             # rebasing catches it (entity/artifact paths may outlive the canvas).
             _register_artifact_path(conn, canvas_id, payload.artifact_path)
+        entity_type = payload.entity_type if payload.type == "entity" else None
+        entity_id = payload.entity_id
+        node_title = payload.title
+        if payload.type == "entity" and entity_type == "stage":
+            canvas_row = conn.execute(
+                "SELECT id, project_id FROM canvas WHERE id = ?", (canvas_id,)
+            ).fetchone()
+            entity_id = _stage_composition_for_canvas(conn, canvas_row)
+            node_title = node_title or "3D Stage"
         x, y = payload.x, payload.y
         if x is None or y is None:
             # No position given: place via the shared artifact-slot layout so
@@ -966,13 +1008,14 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
                 INSERT INTO canvas_node
                     (canvas_id, type, title, x, y, width, height, workflow_id,
                      artifact_path, job_id, status, input_values_json,
+                     entity_type, entity_id,
                      created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     canvas_id,
                     payload.type,
-                    payload.title,
+                    node_title,
                     x,
                     y,
                     payload.width,
@@ -982,6 +1025,8 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
                     payload.job_id,
                     payload.status,
                     payload.input_values_json,
+                    entity_type,
+                    entity_id,
                     _now(),
                     _now(),
                 ),
@@ -1014,6 +1059,31 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
     return out
 
 
+def _stage_composition_for_canvas(conn, canvas_row) -> int:
+    """The canvas's stage composition id (one per canvas; created on demand)."""
+    existing = conn.execute(
+        "SELECT id FROM shot_composition WHERE canvas_id = ? ORDER BY id LIMIT 1",
+        (canvas_row["id"],),
+    ).fetchone()
+    if existing:
+        return int(existing["id"])
+    cur = conn.execute(
+        """
+        INSERT INTO shot_composition
+            (canvas_id, project_id, title, scene_json, created_at, updated_at)
+        VALUES (?, ?, '3D Stage', ?, ?, ?)
+        """,
+        (
+            canvas_row["id"],
+            canvas_row["project_id"],
+            json.dumps(blank_stage()),
+            _now(),
+            _now(),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
 def _register_artifact_path(conn, canvas_id: int, path: str) -> None:
     """Artifact paths under a project canvas are project assets; sandbox ones
     live in the scratch. Nothing to do today beyond keeping the column — the
@@ -1039,10 +1109,11 @@ def _get_node_or_404(conn, canvas_id: int, node_id: int):
 
 def _has_image_source(node) -> bool:
     """Nodes that can feed a data edge: artifacts with a path, or entity
-    nodes backed by a reference image (characters, locations, items)."""
+    nodes backed by a reference image (characters, locations, items, and a
+    Director Desk stage card whose snapshots / synced captures feed the graph)."""
     if node["artifact_path"]:
         return True
-    if node["type"] == "entity" and node["entity_type"] in ("character", "location", "item"):
+    if node["type"] == "entity" and node["entity_type"] in ("character", "location", "item", "stage"):
         return True
     return False
 

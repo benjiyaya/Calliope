@@ -157,10 +157,12 @@ def _canvas_tool(text: str) -> str | None:
 def _shot_tool(text: str) -> str | None:
     if re.search(r"\bkeyframe\b", text, re.I):
         return "add_keyframe"
-    if re.search(r"\b(clear|reset)\b", text, re.I):
-        return "clear_scene"
+    if re.search(r"\b(clear|reset)\b.+\b(motion|keyframes?|tracks?)\b", text, re.I):
+        return "clear_motion"
+    if re.search(r"\b(prompt|rebuild|build)\b", text, re.I):
+        return "build_stage_from_prompt"
     if _WRITE_VERB.search(text):
-        return "add_object"
+        return "add_actor"
     return None
 
 

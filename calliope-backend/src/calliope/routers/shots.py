@@ -1,11 +1,20 @@
-"""Build Scene — shot composition + capture storage.
+"""Director Desk (3D stage) — composition + capture storage.
 
-One composition per agent session (get-or-create, keyed by the UNIQUE
-agent_session_id). `scene_json` is the single source of truth for the 3D
-blockout (objects, transforms, posture v7, shot params); the frontend and the
-agent's shot_builder tools both mutate it through this router. Captures are
-PNG renders posted as data URLs and saved under <assets_dir>/shots/ (served by
-/api/file and rebased on folder moves like every other asset path).
+One composition per scope: an agent session (Build Scene, keyed by the UNIQUE
+``agent_session_id``), a project canvas (the "3D Stage" card, ``canvas_id``),
+or a standalone row. ``scene_json`` is a Director Desk ``StageDocument`` (v2 —
+see ``calliope.stage.models`` and ``calliope-web/src/lib/stage/types.ts``): the
+single source of truth for the stage (cameras, actors, props, lighting, motion
+tracks, gates). The Director Desk UI and the agent's stage tools both mutate
+it through this router.
+
+Legacy v1 documents (the old mannequin-js ``objects[]`` model) are migrated on
+read and on PATCH via ``calliope.stage.migrate.migrate_scene``.
+
+Captures are PNG renders / MP4 recordings posted as data URLs and saved under
+<assets_dir>/shots/ (served by /api/file and rebased on folder moves like every
+other asset path). A capture taken from a camera pin stamps
+``cameras[].lastCapturePath`` + prepends a ``snapshots[]`` entry on the stage.
 """
 from __future__ import annotations
 
@@ -19,29 +28,19 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ValidationError, field_validator
 
 from calliope.config import settings
 from calliope.db import get_db, row_to_dict
 from calliope.events.bus import event_bus
+from calliope.stage.defaults import blank_stage
+from calliope.stage.migrate import is_v2, migrate_scene
+from calliope.stage.models import MAX_SNAPSHOTS, StageDocument
 
 router = APIRouter()
-
-OBJECT_TYPES = {
-    "male",
-    "female",
-    "child",
-    "cube",
-    "plane",
-    "cylinder",
-    "sphere",
-    "capsule",
-    "cone",
-    "torus",
-    "camera",
-}
 
 _MAX_SCENE_JSON_CHARS = 4_000_000
 _MAX_IMAGE_BYTES = 20_000_000
@@ -54,6 +53,8 @@ def _now() -> str:
 
 class ShotCreate(BaseModel):
     agent_session_id: int | None = None
+    canvas_id: int | None = None
+    project_id: int | None = None
     title: str | None = None
     scene_json: str | None = None
 
@@ -84,6 +85,8 @@ class CaptureCreate(BaseModel):
     data_url: str
     label: str | None = None
     meta_json: str | None = None
+    # The camera pin the capture came from (stamps lastCapturePath + snapshot).
+    camera_id: str | None = None
 
     @field_validator("label")
     @classmethod
@@ -91,7 +94,6 @@ class CaptureCreate(BaseModel):
         if v is not None and len(v) > 200:
             raise ValueError("Label too long (max 200 characters)")
         return v
-
 
 
 def scene_gates(scene: dict[str, Any]) -> dict[str, Any]:
@@ -124,49 +126,95 @@ def merge_preserved_gates(incoming: dict[str, Any], existing_raw: str | None) ->
     return incoming
 
 
+def validate_scene_data(raw: Any) -> dict[str, Any]:
+    """Validate a stage document dict; legacy v1 is migrated first.
+
+    Returns the normalized v2 document with optional fields ABSENT
+    (``exclude_none`` — the web types are ``field?: T`` and the duration
+    reconciler tests ``=== undefined``).
+    """
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=422, detail="scene_json must be a JSON object")
+    try:
+        scene = migrate_scene(raw)
+        doc = StageDocument.model_validate(scene)
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {"loc": (), "msg": "invalid stage"}
+        loc = ".".join(str(part) for part in first.get("loc", ()))
+        message = str(first.get("msg") or "invalid stage").removeprefix("Value error, ")
+        detail = f"Invalid stage — {loc}: {message}" if loc else f"Invalid stage — {message}"
+        raise HTTPException(status_code=422, detail=detail) from exc
+    return doc.model_dump(exclude_none=True)
+
+
 def validate_scene_json(raw: str) -> dict[str, Any]:
-    """Light structural validation — the client owns deep validation (posture
-    shapes, value ranges) via the ported posture module."""
     if len(raw) > _MAX_SCENE_JSON_CHARS:
         raise HTTPException(status_code=413, detail="scene_json too large")
     try:
         data = json.loads(raw or "{}")
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=422, detail=f"scene_json is not valid JSON: {exc}")
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=422, detail="scene_json must be a JSON object")
-    objects = data.get("objects", [])
-    if not isinstance(objects, list):
-        raise HTTPException(status_code=422, detail="scene_json.objects must be a list")
-    for idx, obj in enumerate(objects):
-        if not isinstance(obj, dict):
-            raise HTTPException(status_code=422, detail=f"objects[{idx}] must be an object")
-        if not obj.get("id") or not isinstance(obj.get("id"), str):
-            raise HTTPException(status_code=422, detail=f"objects[{idx}].id must be a string")
-        if obj.get("type") not in OBJECT_TYPES:
-            raise HTTPException(
-                status_code=422,
-                detail=f"objects[{idx}].type '{obj.get('type')}' is not a known object type",
-            )
-    return data
+    return validate_scene_data(data)
 
 
-def _composition_out(row: Any, *, include_scene: bool = False) -> dict[str, Any]:
+def _parse_scene_row(row: Any) -> tuple[dict[str, Any], bool]:
+    """``(scene, needs_persist)`` for a stored ``scene_json``.
+
+    v2 documents validate in place; legacy v1 (or an empty/``{}``) document is
+    migrated to a v2 document and reported as needing persistence. A corrupt
+    stored document yields a blank stage WITHOUT requesting persistence (never
+    overwrite what we could not read).
+    """
+    raw_text = (row["scene_json"] or "").strip()
+    try:
+        raw = json.loads(raw_text or "{}")
+    except json.JSONDecodeError:
+        return blank_stage(), False
+    if raw_text and is_v2(raw):
+        try:
+            return StageDocument.model_validate(raw).model_dump(exclude_none=True), False
+        except ValidationError:
+            return blank_stage(), False
+    if not isinstance(raw, dict) or not raw:
+        return blank_stage(), True
+    try:
+        return migrate_scene(raw), True
+    except ValidationError:
+        return blank_stage(), False
+
+
+def _load_scene(conn: Any, row: Any) -> dict[str, Any]:
+    """Read (migrating legacy docs) and persist a migrated document.
+
+    Persisting a migration never bumps ``updated_at`` — the optimistic
+    concurrency token must not change under a client's feet on a plain read.
+    """
+    scene, needs_persist = _parse_scene_row(row)
+    if needs_persist:
+        conn.execute(
+            "UPDATE shot_composition SET scene_json = ? WHERE id = ?",
+            (json.dumps(scene), row["id"]),
+        )
+        conn.commit()
+    return scene
+
+
+def _composition_out(row: Any, *, scene: dict[str, Any] | None = None) -> dict[str, Any]:
+    keys = row.keys() if hasattr(row, "keys") else []
     out = {
         "id": row["id"],
         "agent_session_id": row["agent_session_id"],
+        "canvas_id": row["canvas_id"] if "canvas_id" in keys else None,
+        "project_id": row["project_id"] if "project_id" in keys else None,
         "title": row["title"],
         "capture_request_json": row["capture_request_json"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
-    if include_scene:
-        try:
-            out["scene"] = json.loads(row["scene_json"] or "{}")
-        except json.JSONDecodeError:
-            out["scene"] = {}
+    if scene is not None:
+        out["scene"] = scene
     else:
-        out["has_scene"] = bool(row["scene_json"] and row["scene_json"] != "{}")
+        out["has_scene"] = bool(row["scene_json"] and row["scene_json"] not in ("{}", "[]"))
     return out
 
 
@@ -193,7 +241,7 @@ def _capture_out(row: Any) -> dict[str, Any]:
 def get_or_create_for_session(
     conn: Any, session_id: int, *, title: str | None = None
 ) -> dict[str, Any]:
-    """Shared with the shot_builder plugin: one composition per session."""
+    """One composition per Build Scene session (seeded with a blank stage)."""
     row = conn.execute(
         "SELECT * FROM shot_composition WHERE agent_session_id = ?",
         (session_id,),
@@ -204,9 +252,39 @@ def get_or_create_for_session(
     cur = conn.execute(
         """
         INSERT INTO shot_composition (agent_session_id, title, scene_json, created_at, updated_at)
-        VALUES (?, ?, '{}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         """,
-        (session_id, effective_title[:300]),
+        (session_id, effective_title[:300], json.dumps(blank_stage())),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM shot_composition WHERE id = ?", (cur.lastrowid,)
+    ).fetchone()
+    return row_to_dict(row)
+
+
+def get_or_create_for_canvas(
+    conn: Any, canvas_id: int, *, title: str | None = None
+) -> dict[str, Any]:
+    """One stage composition bound to a canvas (the "3D Stage" card)."""
+    canvas = conn.execute(
+        "SELECT id, project_id FROM canvas WHERE id = ?", (canvas_id,)
+    ).fetchone()
+    if not canvas:
+        raise HTTPException(status_code=404, detail="Canvas not found")
+    row = conn.execute(
+        "SELECT * FROM shot_composition WHERE canvas_id = ? ORDER BY id LIMIT 1",
+        (canvas_id,),
+    ).fetchone()
+    if row:
+        return row_to_dict(row)
+    effective_title = (title or "").strip() or "3D Stage"
+    cur = conn.execute(
+        """
+        INSERT INTO shot_composition (canvas_id, project_id, title, scene_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """,
+        (canvas_id, canvas["project_id"], effective_title[:300], json.dumps(blank_stage())),
     )
     conn.commit()
     row = conn.execute(
@@ -216,11 +294,23 @@ def get_or_create_for_session(
 
 
 @router.get("")
-async def list_shots() -> list[dict[str, Any]]:
+async def list_shots(
+    canvas_id: int | None = None, project_id: int | None = None
+) -> list[dict[str, Any]]:
     conn = get_db(settings.db_path)
     try:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if canvas_id is not None:
+            clauses.append("canvas_id = ?")
+            params.append(canvas_id)
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
-            "SELECT * FROM shot_composition ORDER BY updated_at DESC, id DESC"
+            f"SELECT * FROM shot_composition {where} ORDER BY updated_at DESC, id DESC",
+            params,
         ).fetchall()
         return [_composition_out(r) for r in rows]
     finally:
@@ -231,41 +321,74 @@ async def list_shots() -> list[dict[str, Any]]:
 async def create_shot(payload: ShotCreate) -> dict[str, Any]:
     conn = get_db(settings.db_path)
     try:
+        created = False
         if payload.agent_session_id is not None:
             if not conn.execute(
                 "SELECT id FROM agent_sessions WHERE id = ?", (payload.agent_session_id,)
             ).fetchone():
                 raise HTTPException(status_code=404, detail="Agent session not found")
+            existed = conn.execute(
+                "SELECT 1 FROM shot_composition WHERE agent_session_id = ?",
+                (payload.agent_session_id,),
+            ).fetchone()
             row = get_or_create_for_session(
                 conn, payload.agent_session_id, title=payload.title
             )
-            created = row["created_at"] == row["updated_at"]
+            created = existed is None
+        elif payload.canvas_id is not None:
+            existed = conn.execute(
+                "SELECT 1 FROM shot_composition WHERE canvas_id = ? LIMIT 1",
+                (payload.canvas_id,),
+            ).fetchone()
+            row = get_or_create_for_canvas(conn, payload.canvas_id, title=payload.title)
+            created = existed is None
         else:
+            project_id = payload.project_id
+            if project_id is not None and not conn.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone():
+                raise HTTPException(status_code=404, detail="Project not found")
             title = (payload.title or "").strip() or "Untitled composition"
-            scene = "{}"
+            scene = blank_stage()
             if payload.scene_json is not None:
-                validate_scene_json(payload.scene_json)
-                scene = payload.scene_json
+                scene = validate_scene_json(payload.scene_json)
             cur = conn.execute(
                 """
-                INSERT INTO shot_composition (agent_session_id, title, scene_json, created_at, updated_at)
-                VALUES (NULL, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                INSERT INTO shot_composition
+                    (agent_session_id, canvas_id, project_id, title, scene_json,
+                     created_at, updated_at)
+                VALUES (NULL, NULL, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                 """,
-                (title[:300], scene),
+                (project_id, title[:300], json.dumps(scene)),
             )
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM shot_composition WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
             created = True
-        out = _composition_out(row, include_scene=True)
+        if payload.scene_json is not None and (
+            payload.agent_session_id is not None or payload.canvas_id is not None
+        ):
+            # Session/canvas rows are get-or-create: an explicit document wins.
+            incoming = validate_scene_json(payload.scene_json)
+            conn.execute(
+                "UPDATE shot_composition SET scene_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (json.dumps(incoming), row["id"]),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM shot_composition WHERE id = ?", (row["id"],)
+            ).fetchone()
+        scene = _load_scene(conn, row)
+        out = _composition_out(row, scene=scene)
         out["created"] = created
     finally:
         conn.close()
-    await event_bus.publish(
-        "shot.updated",
-        {"shot_id": out["id"], "reason": "created"},
-    )
+    if created:
+        await event_bus.publish(
+            "shot.updated",
+            {"shot_id": out["id"], "reason": "created"},
+        )
     return out
 
 
@@ -277,12 +400,34 @@ async def get_or_create_by_session(session_id: int) -> dict[str, Any]:
             "SELECT id FROM agent_sessions WHERE id = ?", (session_id,)
         ).fetchone():
             raise HTTPException(status_code=404, detail="Agent session not found")
+        existed = conn.execute(
+            "SELECT 1 FROM shot_composition WHERE agent_session_id = ?", (session_id,)
+        ).fetchone()
         row = get_or_create_for_session(conn, session_id)
-        out = _composition_out(row, include_scene=True)
-        out["created"] = row["created_at"] == row["updated_at"] and not row["scene_json"]
+        scene = _load_scene(conn, row)
+        out = _composition_out(row, scene=scene)
+        out["created"] = existed is None
     finally:
         conn.close()
-    if out.pop("created", False):
+    if out.get("created"):
+        await event_bus.publish("shot.updated", {"shot_id": out["id"], "reason": "created"})
+    return out
+
+
+@router.get("/by-canvas/{canvas_id}")
+async def get_or_create_by_canvas(canvas_id: int) -> dict[str, Any]:
+    conn = get_db(settings.db_path)
+    try:
+        existed = conn.execute(
+            "SELECT 1 FROM shot_composition WHERE canvas_id = ? LIMIT 1", (canvas_id,)
+        ).fetchone()
+        row = get_or_create_for_canvas(conn, canvas_id)
+        scene = _load_scene(conn, row)
+        out = _composition_out(row, scene=scene)
+        out["created"] = existed is None
+    finally:
+        conn.close()
+    if out.get("created"):
         await event_bus.publish("shot.updated", {"shot_id": out["id"], "reason": "created"})
     return out
 
@@ -296,7 +441,8 @@ async def get_shot(shot_id: int) -> dict[str, Any]:
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Composition not found")
-        return _composition_out(row, include_scene=True)
+        scene = _load_scene(conn, row)
+        return _composition_out(row, scene=scene)
     finally:
         conn.close()
 
@@ -349,7 +495,8 @@ async def patch_shot(shot_id: int, payload: ShotPatch) -> dict[str, Any]:
         row = conn.execute(
             "SELECT * FROM shot_composition WHERE id = ?", (shot_id,)
         ).fetchone()
-        out = _composition_out(row, include_scene=True)
+        scene = _load_scene(conn, row)
+        out = _composition_out(row, scene=scene)
     finally:
         conn.close()
     await event_bus.publish(
@@ -478,17 +625,52 @@ async def _transcode_video_to_mp4(raw: bytes, src_ext: str) -> bytes:
         return dst.read_bytes()
 
 
+def _merge_capture_meta(raw_meta: str | None, camera_id: str | None) -> str | None:
+    meta: dict[str, Any] | None = None
+    if raw_meta:
+        try:
+            parsed = json.loads(raw_meta)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=422, detail=f"meta_json invalid: {exc}")
+        meta = parsed if isinstance(parsed, dict) else {"raw": parsed}
+    if camera_id:
+        meta = dict(meta or {})
+        meta["cameraId"] = camera_id
+    return json.dumps(meta) if meta is not None else None
+
+
+def _stamp_capture_on_stage(scene: dict[str, Any], camera_id: str, file_path: str, label: str | None, kind: str) -> None:
+    """Stamp the camera pin + prepend a snapshot (JSON-level, no re-validate)."""
+    if kind == "image":
+        for cam in scene.get("cameras") or []:
+            if isinstance(cam, dict) and cam.get("id") == camera_id:
+                cam["lastCapturePath"] = file_path
+                cam["lastCaptureUrl"] = f"/api/file?path={quote(file_path)}"
+                break
+    snap = {
+        "id": f"snap-{uuid.uuid4().hex[:8]}",
+        "cameraId": camera_id,
+        "label": label or ("Capture" if kind == "image" else "Recording"),
+        "assetPath": file_path,
+        "createdAt": _now(),
+    }
+    snaps = scene.get("snapshots") if isinstance(scene.get("snapshots"), list) else []
+    scene["snapshots"] = [snap] + [s for s in snaps if isinstance(s, dict)][: MAX_SNAPSHOTS - 1]
+
+
 @router.post("/{shot_id}/captures")
 async def create_capture(shot_id: int, payload: CaptureCreate) -> dict[str, Any]:
     raw, ext, kind = _decode_data_url(payload.data_url)
     if kind == "video" and ext != "mp4":
         raw = await _transcode_video_to_mp4(raw, ext)
         ext = "mp4"
+    meta_json = _merge_capture_meta(payload.meta_json, payload.camera_id)
     conn = get_db(settings.db_path)
     try:
-        if not conn.execute(
-            "SELECT id FROM shot_composition WHERE id = ?", (shot_id,)
-        ).fetchone():
+        row = conn.execute(
+            "SELECT * FROM shot_composition WHERE id = ?", (shot_id,)
+        ).fetchone()
+        if not row:
             raise HTTPException(status_code=404, detail="Composition not found")
         shots_dir = settings.assets_dir / "shots" / str(shot_id)
         shots_dir.mkdir(parents=True, exist_ok=True)
@@ -499,7 +681,7 @@ async def create_capture(shot_id: int, payload: CaptureCreate) -> dict[str, Any]
             INSERT INTO shot_capture (composition_id, kind, label, file_path, meta_json, created_at)
             VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """,
-            (shot_id, kind, payload.label, str(file_path), payload.meta_json),
+            (shot_id, kind, payload.label, str(file_path), meta_json),
         )
         # The capture request has been fulfilled — clear it so the next
         # request_capture polls for a fresh one.
@@ -508,11 +690,24 @@ async def create_capture(shot_id: int, payload: CaptureCreate) -> dict[str, Any]
             "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (shot_id,),
         )
+        if payload.camera_id:
+            scene, _ = _parse_scene_row(row)
+            _stamp_capture_on_stage(scene, payload.camera_id, str(file_path), payload.label, kind)
+            conn.execute(
+                "UPDATE shot_composition SET scene_json = ? WHERE id = ?",
+                (json.dumps(scene), shot_id),
+            )
         conn.commit()
         row = conn.execute(
             "SELECT * FROM shot_capture WHERE id = ?", (cur.lastrowid,)
         ).fetchone()
         out = _capture_out(row)
+        # The capture bumps updated_at (request cleared) — hand the editor the
+        # fresh concurrency token so its next autosave does not 409.
+        comp_row = conn.execute(
+            "SELECT updated_at FROM shot_composition WHERE id = ?", (shot_id,)
+        ).fetchone()
+        out["composition_updated_at"] = comp_row["updated_at"] if comp_row else None
     finally:
         conn.close()
     await event_bus.publish(
@@ -522,6 +717,7 @@ async def create_capture(shot_id: int, payload: CaptureCreate) -> dict[str, Any]
             "capture_id": out["id"],
             "file_path": out["file_path"],
             "label": out["label"],
+            "camera_id": payload.camera_id,
         },
     )
     return out
@@ -582,13 +778,7 @@ def _load_composition_scene(conn: Any, shot_id: int) -> tuple[Any, dict[str, Any
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Composition not found")
-    try:
-        scene = json.loads(row["scene_json"] or "{}")
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=422, detail=f"scene_json invalid: {exc}") from exc
-    if not isinstance(scene, dict):
-        raise HTTPException(status_code=422, detail="scene_json must be an object")
-    return row, scene
+    return row, _load_scene(conn, row)
 
 
 def _insert_capture_file(
@@ -622,7 +812,7 @@ def _insert_capture_file(
 
 @router.post("/{shot_id}/gates")
 async def record_scene_gate(shot_id: int, payload: GateRecordRequest) -> dict[str, Any]:
-    """Record Brief or Cut approval from the Build Scene UI (source defaults to ui).
+    """Record Brief or Cut approval from the Director Desk UI (source defaults to ui).
 
     Mirrors agent ``record_build_scene_gate`` so a human at the keyboard can
     Approve Cut without an ask_user turn.

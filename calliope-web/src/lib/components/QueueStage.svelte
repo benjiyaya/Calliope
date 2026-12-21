@@ -22,7 +22,7 @@
 	import { normalizeInputRole } from '$lib/comfy/parser';
 	import { carryValuesAcrossWorkflows, sanitizeWorkflowValues } from '$lib/comfy/carryValues';
 	import type { AssetOption } from '$lib/assetPicker';
-	import { shotApi } from '$lib/shot/api';
+	import { stageApi } from '$lib/stage/api';
 	import { progressFor } from '$lib/jobProgress';
 	import SafeMedia from './SafeMedia.svelte';
 	import PromptPreviewModal from './video/PromptPreviewModal.svelte';
@@ -125,8 +125,8 @@
 	const shotCapturesQuery = createQuery({
 		queryKey: ['shot-captures-all'],
 		queryFn: async () => {
-			const comps = await shotApi.listCompositions();
-			const pages = await Promise.all(comps.map((c) => shotApi.listCaptures(c.id)));
+			const comps = await stageApi.listCompositions();
+			const pages = await Promise.all(comps.map((c) => stageApi.listCaptures(c.id)));
 			return pages.flatMap((caps, i) =>
 				caps.map((cap) => ({ ...cap, compTitle: comps[i].title })),
 			);
@@ -217,7 +217,7 @@
 		for (const up of $uploadsQuery.data ?? []) {
 			// Documents are agent-context files, not Comfy job inputs — never
 			// offer them in a reference picker.
-			if (up.kind === 'document') continue;
+			if (up.kind === 'document' || up.kind === 'model') continue;
 			opts.push({ label: `${up.name} · ${t('queue.uploadSuffix')}`, path: up.path, kind: up.kind, group: 'upload' });
 		}
 		for (const cap of $shotCapturesQuery.data ?? []) {

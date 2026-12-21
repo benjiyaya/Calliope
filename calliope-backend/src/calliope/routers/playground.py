@@ -118,6 +118,10 @@ UPLOAD_KIND_BY_EXT: dict[str, str] = {
     # .m4a uploads succeed here and land in Comfy's input dir, but some builds
     # reject it at /prompt validation — prefer wav/mp3 for ref audio.
     ".m4a": "audio",
+    # Director Desk 3D models (GLB/GLTF/OBJ props and whole-set scenes).
+    ".glb": "model",
+    ".gltf": "model",
+    ".obj": "model",
     # Documents are agent-context material (script uploads projected as text),
     # never Comfy job inputs — the agent routers' kind validators accept them.
     ".txt": "document",

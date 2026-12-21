@@ -84,7 +84,7 @@ def test_scene_origin_stays_on_shot():
     # One scoped call; the required_tool is the first named write, and the
     # plan is write-required either way (a prose reply writes nothing).
     assert plans[0].write_required is True
-    assert plans[0].required_tool in ("add_object", "add_keyframe")
+    assert plans[0].required_tool == "add_keyframe"
 
 
 def test_story_cue_schedules_story():

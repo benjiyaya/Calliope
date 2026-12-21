@@ -7,7 +7,7 @@
 		"build": "vite build",
 		"preview": "vite preview",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-		"test": "node scripts/check-storage-ssr.mjs && node scripts/check-carry-values.mjs && node scripts/check-editor-timeline.mjs",
+		"test": "node scripts/check-storage-ssr.mjs && node scripts/check-carry-values.mjs && node scripts/check-editor-timeline.mjs && node scripts/check-stage-utils.mjs",
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write ."
 	},
@@ -30,10 +30,9 @@
 	},
 	"dependencies": {
 		"@tanstack/svelte-query": "^5.66.0",
-		"@types/three": "0.185.0",
+		"@types/three": "^0.187.0",
 		"@xyflow/svelte": "^1.6.5",
-		"mannequin-js": "5.2.3",
-		"three": "0.185.1"
+		"three": "^0.187.0"
 	},
 	"type": "module"
 }
