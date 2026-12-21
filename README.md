@@ -94,6 +94,7 @@ The app walks a project through four stages — **Story, Assets, Script, Video**
 - **Script:** **Regenerate Script** also opens a project-linked Agents chat (pre-filled) to rewrite the per-scene script. Scenes preserve the full screenplay: complete action prose and verbatim dialogue. Then **Break into shots** splits a scene into its shot clips — an LLM coverage pass allocates every dialogue line and action beat across clips of ~5–10 seconds (a 2-minute dialogue scene becomes a dozen clips, not one). Scenes link back to the characters and locations from the Story stage.
 - **Video:** each clip gets rendered by a **Generate** pass that queues a job on ComfyUI with the right prompt and reference images (plus optional video/audio file refs, if the workflow declares an `(Input:video)` node — see [Video inputs are workflow-owned](#video-inputs-are-workflow-owned-no-auto-chaining)).
 - **Film view:** once clips are rendered, **Export film** stitches them with ffmpeg: clips are normalized to 1080p at the **majority frame rate of the clips themselves** (24 fps clips export at 24 fps; mixed-rate projects conform to whichever rate most clips use), joined with 0.5s crossfades (a hard cut where a clip continues the one before it through H3 motion context — see [Continuing a clip](#continuing-a-clip-h3-motion-context)), and loudness-normalized into one final file.
+- **Video editor (the project timeline):** **Edit timeline** opens a full-screen editor for the cut the Film view exports (ported from [opentv](https://github.com/nexu-io/opentv)). The timeline starts as exactly that auto-stitch — every rendered clip in playback order, crossfades where the stitch had them — so a project that never opens the editor exports as before. In the editor you can trim, split, reorder and duplicate clips on **V1**, change speed, volume, color grade and transitions (fade / dissolve / wipe / slide), add images, voiceover, BGM and SFX tracks, and edit subtitles (seeded from the script dialogue). Aspect ratio (16:9 / 9:16 / 1:1 / 4:3), 720p/1080p and the output frame rate are project settings. **Download Video** renders the cut with ffmpeg (normalize → transitions → audio mix with loudness normalization → subtitles burned or attached as a selectable track, plus an `.srt` sidecar). The cut is stored per project and autosaves; **Export film** on the Film view renders the saved cut. Script dialogue ships as a soft subtitle track by default and is burned in only when you add or import cues yourself.
 - When everything is done the project is automatically marked **Completed**.
 
 **Playground** is a free-form generation page outside the project pipeline: run any imported workflow with arbitrary inputs, upload your own files (image / video / audio) as inputs, and optionally attach a result to a project as an asset.
@@ -270,7 +271,9 @@ silently dropped and the command still exits 0.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE) 
+This project is licensed under the [MIT License](LICENSE).
+
+Parts of the Video Editor (and, as they land, the 3D Director Desk and the canvas UI) are ported from [nexu-io/opentv](https://github.com/nexu-io/opentv) (Apache-2.0). Those files keep their Apache-2.0 license and carry an attribution header; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Repo layout
 
@@ -278,8 +281,10 @@ This project is licensed under the [MIT License](LICENSE)
 calliope-backend/            FastAPI backend (Python)
   src/calliope/authoring/    the only place SQL lives; shared with the web UI
   src/calliope/cli/          calliope-cli — no SQL, no shell, no model calls
+  src/calliope/timeline/     video editor cut: seed, subtitles, ffmpeg render
   skills_opencode/           agent-facing skill for the CLI
 calliope-web/                SvelteKit frontend
+  src/lib/editor/            video editor core (opentv port, Apache-2.0)
 calliope-cli.bat             CLI entry point (Windows)
 example_ComfyUI_workflows/   ready-to-import API-format workflow JSONs
 docs/wiki/                   design notes (wiki source): ComfyUI HTTP vs MCP, multi-ref workflows

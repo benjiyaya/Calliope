@@ -1,4 +1,5 @@
 import type { AgentComposerPayload } from '$lib/agentComposer';
+import type { EditorTimelineState } from '$lib/editor/types';
 import { t } from '$lib/i18n.svelte';
 
 const API_BASE = '';
@@ -538,8 +539,60 @@ export const jobsApi = {
 			method: 'POST',
 			body: JSON.stringify(payload),
 		}),
-	exportFilm: (projectId: number) =>
-		api<{ ok: boolean; job: Job }>(`/api/jobs/projects/${projectId}/export`, { method: 'POST' }),
+	/**
+	 * Export the film. `source` picks the cut: "timeline" renders the saved
+	 * video-editor cut (or its auto-seed), "auto" is the legacy stitch over the
+	 * clips table; omitted = timeline when a saved cut exists, auto otherwise.
+	 */
+	exportFilm: (projectId: number, payload: { source?: TimelineSource } = {}) =>
+		api<{ ok: boolean; job: Job }>(`/api/jobs/projects/${projectId}/export`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+		}),
+};
+
+// ── Project timeline (the video editor's cut) ────────────────────────────
+
+export type TimelineSource = 'timeline' | 'auto';
+
+export interface TimelineProbe {
+	exists: boolean;
+	durationSec?: number;
+	videoDurationSec?: number;
+	hasAudio?: boolean;
+	hasVideo?: boolean;
+	fps?: number;
+	width?: number;
+	height?: number;
+	/** Set when the file exists but ffprobe could not read it. */
+	error?: string;
+}
+
+export interface TimelineResponse {
+	timeline: EditorTimelineState;
+	/** Optimistic-concurrency token — echo it back as `base_updated_at`. */
+	updated_at: string | null;
+	/** False when this is the auto-seed of a project that never opened the editor. */
+	persisted: boolean;
+}
+
+export const timelineApi = {
+	get: (projectId: number) => api<TimelineResponse>(`/api/projects/${projectId}/timeline`),
+	/** Save the whole document. Rejects with "409: …" when `baseUpdatedAt` is stale. */
+	save: (projectId: number, timeline: EditorTimelineState, baseUpdatedAt: string | null) =>
+		api<{ ok: boolean; updated_at: string; timeline: EditorTimelineState }>(
+			`/api/projects/${projectId}/timeline`,
+			{ method: 'PUT', body: JSON.stringify({ timeline, base_updated_at: baseUpdatedAt }) },
+		),
+	/** Drop the saved cut; the project goes back to exporting the auto-seed. */
+	reset: (projectId: number) =>
+		api<TimelineResponse>(`/api/projects/${projectId}/timeline`, { method: 'DELETE' }),
+	/** Batch ffprobe — one round trip for every clip's real duration. */
+	probe: (projectId: number, paths: string[]) =>
+		api<{ media: Record<string, TimelineProbe> }>(
+			`/api/projects/${projectId}/timeline/probe`,
+			{ method: 'POST', body: JSON.stringify({ paths }) },
+		),
 };
 
 export type PlaygroundAttachTarget = 'character_sheet' | 'location' | 'item' | 'scene';

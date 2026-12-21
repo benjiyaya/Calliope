@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { goto } from '$app/navigation';
 	import { toStore } from 'svelte/store';
 	import { toast } from '$lib/toast';
 	import { t } from '$lib/i18n.svelte';
@@ -9,6 +10,7 @@
 		playgroundApi,
 		projects,
 		settings as settingsApi,
+		timelineApi,
 		workflows,
 		type Clip,
 		type Job,
@@ -132,6 +134,22 @@
 	});
 
 	const scenes = $derived(($scenesQuery.data?.scenes ?? []) as Scene[]);
+	// A saved video-editor cut replaces the auto-stitch behind Export film.
+	const timelineQuery = createQuery(
+		toStore(() => ({
+			queryKey: ['timeline', projectId],
+			queryFn: () => timelineApi.get(projectId),
+			enabled: scenes.length > 0,
+		})),
+	);
+	/** Video clips in the saved cut; null while the project exports the auto-stitch. */
+	const editedTimeline = $derived.by(() => {
+		const data = $timelineQuery.data;
+		return data?.persisted
+			? data.timeline.clips.filter((c) => c.track === 'video').length
+			: null;
+	});
+	const openEditor = () => goto(`/project/${projectId}/editor`);
 	/** Flattened clips in playback order — the renderable units. */
 	const allClips = $derived(
 		scenes.flatMap((s) => (s.clips ?? []).map((c) => ({ clip: c, scene: s }))),
@@ -914,6 +932,11 @@
 		<Button variant="secondary" onclick={togglePause}>
 			{$queueStatusQuery.data?.paused ? t('queue.resumeQueue') : t('queue.pauseQueue')}
 		</Button>
+		{#if scenes.length > 0}
+			<Button variant="secondary" onclick={openEditor} title={t('queue.editTimeline')}>
+				<Icon name="scissors" size={14} /> {t('queue.editTimeline')}
+			</Button>
+		{/if}
 		<div class="view-toggle" role="tablist" aria-label={t('queue.viewAria')}>
 			<button
 				type="button"
@@ -1071,6 +1094,17 @@
 			<span class="marquee-chip">
 				<StatusChip status={filmChip.status} label={filmChip.label} />
 			</span>
+			{#if editedTimeline != null}
+				<button
+					type="button"
+					class="edited-chip"
+					onclick={openEditor}
+					title={t('queue.openEditor')}
+				>
+					<Icon name="scissors" size={12} />
+					{t('queue.editedTimeline', { n: editedTimeline })}
+				</button>
+			{/if}
 		</div>
 
 		<div class="program-frame">
@@ -1366,6 +1400,28 @@
 		flex-shrink: 0;
 		display: flex;
 		align-items: center;
+	}
+	.edited-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex-shrink: 0;
+		padding: 3px 10px;
+		border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+		border-radius: 9999px;
+		background: color-mix(in srgb, var(--accent) 12%, transparent);
+		color: var(--text-primary);
+		font-family: inherit;
+		font-size: 12px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+	.edited-chip:hover {
+		background: color-mix(in srgb, var(--accent) 20%, transparent);
+	}
+	.edited-chip:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
 	}
 	.program-frame {
 		position: relative;

@@ -301,3 +301,25 @@ class BatchPromptRequest(BaseModel):
     # Default false: compile = the instant deterministic template. force=true
     # asks the LLM for a fresh rewrite per clip (slow — one call per clip).
     force: bool = False
+
+
+class TimelineSaveRequest(BaseModel):
+    """PUT the whole video-editor cut (opentv's EditorTimelineState document)."""
+
+    timeline: dict[str, Any]
+    # Server updated_at the client last saw. A mismatch means another tab (or
+    # a reset) wrote in between → 409 and the client reloads.
+    base_updated_at: str | None = None
+
+
+class TimelineProbeRequest(BaseModel):
+    """Batch ffprobe for the editor's duration reconciliation and preflight."""
+
+    paths: list[str] = Field(default_factory=list, max_length=500)
+
+
+class ExportFilmRequest(BaseModel):
+    # "timeline" renders the saved edit (or its auto-seed); "auto" is the legacy
+    # stitch over clips in playback order. None = timeline when a saved cut
+    # exists, auto otherwise.
+    source: Literal["timeline", "auto"] | None = None

@@ -17,11 +17,13 @@ from calliope.events.bus import event_bus
 from calliope.export.runner import kill_running
 from calliope.models.schemas import (
     BatchPromptRequest,
+    ExportFilmRequest,
     GenerateVideosRequest,
     JobCreate,
     PreviewPromptRequest,
 )
 from calliope.queue.manager import queue_manager
+from calliope.timeline import store as timeline_store
 
 router = APIRouter()
 
@@ -139,18 +141,27 @@ async def batch_prompt(project_id: int, payload: BatchPromptRequest) -> dict[str
 
 
 @router.post("/projects/{project_id}/export")
-async def export_film(project_id: int) -> dict[str, Any]:
+async def export_film(
+    project_id: int, payload: ExportFilmRequest | None = None
+) -> dict[str, Any]:
+    body = payload or ExportFilmRequest()
+    source = body.source or (
+        "timeline" if timeline_store.load_timeline(project_id) is not None else "auto"
+    )
     conn = get_db(settings.db_path)
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) AS n FROM clips WHERE project_id = ? AND clip_path IS NOT NULL",
-            (project_id,),
-        ).fetchone()
-        if not row or row["n"] == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="No clips to export — generate videos first",
-            )
+        if source == "auto":
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM clips WHERE project_id = ? AND clip_path IS NOT NULL",
+                (project_id,),
+            ).fetchone()
+            if not row or row["n"] == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No clips to export — generate videos first",
+                )
+        # The timeline path checks its own video track inside the job (the
+        # saved cut may hold images and audio the clips table knows nothing about).
         # Supersede leftover pending exports so a re-Export always starts fresh
         conn.execute(
             """
@@ -164,7 +175,9 @@ async def export_film(project_id: int) -> dict[str, Any]:
         conn.commit()
     finally:
         conn.close()
-    job = queue_manager.enqueue(project_id=project_id, kind="export", payload={})
+    job = queue_manager.enqueue(
+        project_id=project_id, kind="export", payload={"source": source}
+    )
     await event_bus.publish(
         "job.created",
         {

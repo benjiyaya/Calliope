@@ -7,6 +7,11 @@ involved; export jobs run locally against files on disk.
 A join where the second clip continues the first through H3 motion context
 (``continued_from_clip_id``) is a hard cut instead: the motion and sound already
 run across it, and a crossfade would double the overlap.
+
+The ``export`` job kind carries two cuts. A project that saved a video editor
+timeline (``calliope.timeline``, ``edit_timeline``) renders THAT document; the
+pipeline below is the legacy auto-stitch, which still runs for projects that
+never opened the editor — and is what the timeline's auto-seed reproduces.
 """
 from __future__ import annotations
 
@@ -35,6 +40,17 @@ XFADE_SEC = 0.5
 PROGRESS_MIN_INTERVAL_SEC = 1.0
 
 _running: dict[int, asyncio.subprocess.Process] = {}
+
+
+def set_running(job_id: int, proc: asyncio.subprocess.Process) -> None:
+    """Track the live ffmpeg process of a running export. A timeline render
+    swaps processes between its passes, so it re-registers each one."""
+    _running[job_id] = proc
+
+
+def clear_running(job_id: int, proc: asyncio.subprocess.Process) -> None:
+    if _running.get(job_id) is proc:
+        _running.pop(job_id, None)
 
 
 def kill_running(job_id: int) -> bool:
@@ -293,6 +309,12 @@ def build_ffmpeg_cmd(
     return cmd
 
 
+def _export_dest(project_id: int, job_id: int) -> Path:
+    dest_dir = Path(config.settings.assets_dir) / str(project_id) / "export"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    return dest_dir / f"{slugify(_project_title(project_id))}-job{job_id}.mp4"
+
+
 async def run_export(
     job: dict[str, Any],
     payload: dict[str, Any],
@@ -300,7 +322,97 @@ async def run_export(
     *,
     dry_run: bool = False,
 ) -> list[str]:
-    """Run one export job; returns the output mp4 path list."""
+    """Run one export job; returns the output path list.
+
+    ``payload["source"]`` picks the cut: ``"timeline"`` renders the saved video
+    editor timeline (or its auto-seed when none was ever saved), ``"auto"`` is
+    the legacy stitch over clips in playback order, and unset means timeline
+    when a saved cut exists, auto otherwise.
+    """
+    source = (payload or {}).get("source")
+    if source not in (None, "timeline", "auto"):
+        raise RuntimeError(f"Unknown export source {source!r}")
+    saved = None
+    if source != "auto":
+        from calliope.timeline import store as timeline_store
+
+        saved = timeline_store.load_timeline(job["project_id"])
+    if source == "timeline" or saved is not None:
+        return await _run_timeline_export(job, bus, saved=saved, dry_run=dry_run)
+    return await _run_auto_export(job, bus, dry_run=dry_run)
+
+
+async def _run_timeline_export(
+    job: dict[str, Any], bus: Any, *, saved: dict[str, Any] | None, dry_run: bool
+) -> list[str]:
+    """Render the saved edit — or, for a project that never opened the editor,
+    its auto-seed (the legacy stitch expressed as a cut)."""
+    from pydantic import ValidationError
+
+    from calliope.timeline import store as timeline_store
+    from calliope.timeline.models import EditorTimelineState
+    from calliope.timeline.render import render_timeline
+    from calliope.timeline.seed import probe_clip_durations, seed_timeline
+
+    project_id = job["project_id"]
+    job_id = job["id"]
+    try:
+        if saved:
+            doc = EditorTimelineState.model_validate(saved["timeline"])
+        else:
+            # A never-saved cut must play every clip in full, exactly like the
+            # legacy stitch: seed from the REAL lengths, not the planned ones.
+            doc = EditorTimelineState.model_validate(
+                seed_timeline(
+                    project_id, real_durations=await probe_clip_durations(project_id)
+                )
+            )
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        raise RuntimeError(
+            f"Saved timeline is invalid ({first.get('msg', 'validation error')} "
+            f"at {'.'.join(str(p) for p in first.get('loc', ()))})"
+        ) from exc
+    if not doc.video_clips():
+        raise RuntimeError("No clips on the video track — generate videos first")
+
+    dest = _export_dest(project_id, job_id)
+    if dry_run:
+        write_placeholder_mp4(dest, label=f"job-{job_id}-export")
+        return [str(dest)]
+
+    async def report(percent: float, message: str) -> None:
+        await bus.publish(
+            "job.progress",
+            {
+                "job_id": job_id,
+                "kind": "export",
+                "percent": round(percent, 1),
+                "message": message,
+            },
+        )
+
+    # A cut the user never saved follows the clips' own majority frame rate
+    # (the legacy rule); a saved cut states its fps.
+    fps = float(doc.fps) if saved else None
+    outputs = await render_timeline(doc, dest, job_id=job_id, fps=fps, on_progress=report)
+    movie = next((p for p in outputs if p.lower().endswith(".mp4")), None)
+    if saved and movie:
+        timeline_store.stamp_last_rendered(project_id, movie)
+    await bus.publish(
+        "job.progress",
+        {"job_id": job_id, "kind": "export", "percent": 100.0, "message": "Export complete"},
+    )
+    return outputs
+
+
+async def _run_auto_export(
+    job: dict[str, Any],
+    bus: Any,
+    *,
+    dry_run: bool = False,
+) -> list[str]:
+    """The legacy stitch: every clip with a video, in playback order."""
     project_id = job["project_id"]
     job_id = job["id"]
     clips, skipped = collect_clips(project_id)
@@ -321,9 +433,7 @@ async def run_export(
             },
         )
 
-    dest_dir = Path(config.settings.assets_dir) / str(project_id) / "export"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"{slugify(_project_title(project_id))}-job{job_id}.mp4"
+    dest = _export_dest(project_id, job_id)
 
     if dry_run:
         write_placeholder_mp4(dest, label=f"job-{job_id}-export")

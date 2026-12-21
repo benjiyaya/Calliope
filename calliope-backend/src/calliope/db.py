@@ -268,6 +268,17 @@ CREATE TABLE IF NOT EXISTS shot_capture (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_shot_capture_composition ON shot_capture(composition_id);
+
+-- Video editor timeline: one editable cut per project (the EditorTimelineState
+-- document ported from opentv). Seeded from the project's rendered clips in
+-- playback order the first time it is read; the export renders THIS document
+-- when a row exists and the legacy auto-stitch otherwise. clips[].assetPath
+-- values are absolute and rebased by rebase_stale_asset_paths on folder moves.
+CREATE TABLE IF NOT EXISTS edit_timeline (
+    project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    doc_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -566,6 +577,33 @@ def rebase_stale_asset_paths(conn: sqlite3.Connection, data_dir: Path, assets_di
             conn.execute(
                 f"UPDATE {table} SET video_settings_json = ? WHERE id = ?",
                 (json.dumps(data), row["id"]),
+            )
+            count += 1
+    # The video editor timeline stores one absolute media path per clip.
+    rows = conn.execute(
+        "SELECT project_id, doc_json FROM edit_timeline WHERE doc_json IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            doc = json.loads(row["doc_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        clips = doc.get("clips") if isinstance(doc, dict) else None
+        if not isinstance(clips, list):
+            continue
+        changed = False
+        for clip in clips:
+            if not isinstance(clip, dict):
+                continue
+            path = clip.get("assetPath")
+            new = _rebase_path(path, data_dir, assets_dir) if isinstance(path, str) else None
+            if new:
+                clip["assetPath"] = new
+                changed = True
+        if changed:
+            conn.execute(
+                "UPDATE edit_timeline SET doc_json = ? WHERE project_id = ?",
+                (json.dumps(doc), row["project_id"]),
             )
             count += 1
     return count
