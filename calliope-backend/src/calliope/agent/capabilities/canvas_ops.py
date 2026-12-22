@@ -75,6 +75,73 @@ def summarize_canvas(project_id: int | None, session_id: int | None) -> dict[str
         conn.close()
 
 
+
+
+def _workflow_row(conn: Any, workflow_id: int | None) -> Any:
+    if workflow_id is None:
+        return None
+    return conn.execute(
+        "SELECT workflow_json, input_schema FROM workflows WHERE id = ?", (workflow_id,)
+    ).fetchone()
+
+
+def _workflow_inputs(conn: Any, workflow_id: int | None) -> list[dict[str, Any]]:
+    """The workflow's dynamic input slots (stored input_schema, else parsed)."""
+    from calliope.comfyui.input_map import workflow_inputs
+
+    row = _workflow_row(conn, workflow_id)
+    if row is None:
+        return []
+    return workflow_inputs(row["workflow_json"], row["input_schema"])
+
+
+def _resolve_input_values(
+    conn: Any, workflow_id: int | None, raw: Any
+) -> dict[str, Any]:
+    """Resolve semantic inputs (prompt, width, height, …) onto node ids.
+
+    Uses the same resolver as the review commit and the manual run endpoints:
+    canonical roles win, legacy/odd tags match by kind + label (e.g. a textarea
+    tagged "(input:image) Input Image" or two "(input:int)" Width/Height
+    nodes). Explicit node-id keys pass through; unknown keys are dropped."""
+    from calliope.comfyui.input_map import (
+        resolve_input_values,
+        workflow_inputs,
+        workflow_node_ids,
+    )
+
+    row = _workflow_row(conn, workflow_id)
+    if row is None:
+        return {}
+    inputs = workflow_inputs(row["workflow_json"], row["input_schema"])
+    return resolve_input_values(inputs, raw, workflow_node_ids(row["workflow_json"]))
+
+
+def _prompt_node_id(conn: Any, workflow_id: int | None) -> str | None:
+    from calliope.comfyui.input_map import prompt_node_id
+
+    return prompt_node_id(_workflow_inputs(conn, workflow_id))
+
+
+def _values_json(raw: str | None) -> dict[str, Any]:
+    try:
+        values = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return values if isinstance(values, dict) else {}
+
+
+def _next_spawn_pos(conn: Any, canvas_id: int) -> tuple[float, float]:
+    """New cards spawn to the right of the rightmost card (a clean row for
+    a batch like "create 10 images")."""
+    rows = conn.execute(
+        "SELECT x FROM canvas_node WHERE canvas_id = ? AND deleted = 0", (canvas_id,)
+    ).fetchall()
+    if not rows:
+        return 80.0, 80.0
+    return max(float(row["x"] or 0) for row in rows) + 340.0, 80.0
+
+
 def create_canvas_node(
     project_id: int | None, session_id: int | None, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -84,30 +151,49 @@ def create_canvas_node(
     title = (args.get("title") or kind).strip()
     if not title:
         return {"ok": False, "error": "title is required"}
+    workflow_id = as_int(args.get("workflow_id"))
     canvas = canvas_for(project_id, session_id)
     conn = connect()
     try:
+        has_pos = args.get("x") is not None or args.get("y") is not None
+        spawn_x, spawn_y = (80.0, 80.0) if has_pos else _next_spawn_pos(conn, canvas["id"])
+        values: dict[str, Any] = {}
+        raw = args.get("input_values")
+        if raw is None:
+            raw = args.get("input_values_json")
+        values.update(_resolve_input_values(conn, workflow_id, raw))
+        prompt = args.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            values[_prompt_node_id(conn, workflow_id) or "prompt"] = prompt.strip()
         cur = conn.execute(
             """
             INSERT INTO canvas_node
                 (canvas_id, type, title, x, y, workflow_id, entity_type, entity_id,
-                 artifact_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 artifact_path, input_values_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 canvas["id"],
                 kind,
                 title,
-                float(args.get("x") or 80),
-                float(args.get("y") or 80),
-                as_int(args.get("workflow_id")),
+                float(args["x"]) if args.get("x") is not None else spawn_x,
+                float(args["y"]) if args.get("y") is not None else spawn_y,
+                workflow_id,
                 args.get("entity_type"),
                 as_int(args.get("entity_id")),
                 args.get("artifact_path"),
+                json.dumps(values),
             ),
         )
         conn.commit()
-        return {"ok": True, "node_id": int(cur.lastrowid), "canvas_id": canvas["id"]}
+        out: dict[str, Any] = {
+            "ok": True,
+            "node_id": int(cur.lastrowid),
+            "canvas_id": canvas["id"],
+        }
+        if values:
+            out["input_values"] = values
+        return out
     finally:
         conn.close()
 
@@ -115,6 +201,9 @@ def create_canvas_node(
 def update_canvas_node(
     project_id: int | None, session_id: int | None, args: dict[str, Any]
 ) -> dict[str, Any]:
+    """Move/retitle a card or edit its inputs. input_values MERGE over the
+    stored values; keys may be workflow roles (prompt, width, height, …) and
+    resolve onto the workflow's (Input:role) nodes."""
     node_id = as_int(args.get("node_id"))
     if node_id is None:
         return {"ok": False, "error": "node_id is required"}
@@ -123,22 +212,40 @@ def update_canvas_node(
     for key in ("title", "x", "y", "status"):
         if args.get(key) is not None:
             data[key] = args[key]
-    if args.get("input_values") is not None:
-        data["input_values_json"] = json.dumps(args["input_values"])
-    if not data:
-        return {"ok": False, "error": "Nothing to update"}
     conn = connect()
     try:
+        row = conn.execute(
+            "SELECT id, workflow_id, input_values_json FROM canvas_node "
+            "WHERE id = ? AND canvas_id = ?",
+            (node_id, canvas["id"]),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"Node {node_id} not found on this canvas"}
+        workflow_id = as_int(row["workflow_id"])
+        raw = args.get("input_values")
+        if raw is None:
+            raw = args.get("input_values_json")
+        new_values = _resolve_input_values(conn, workflow_id, raw)
+        prompt = args.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            new_values[_prompt_node_id(conn, workflow_id) or "prompt"] = prompt.strip()
+        if new_values:
+            merged = _values_json(row["input_values_json"])
+            merged.update(new_values)
+            data["input_values_json"] = json.dumps(merged)
+        if not data:
+            return {"ok": False, "error": "Nothing to update"}
         fields = ", ".join(f"{key} = :{key}" for key in data)
-        cur = conn.execute(
+        conn.execute(
             f"UPDATE canvas_node SET {fields}, updated_at = CURRENT_TIMESTAMP "
             "WHERE id = :id AND canvas_id = :canvas_id",
             {**data, "id": node_id, "canvas_id": canvas["id"]},
         )
         conn.commit()
-        if cur.rowcount == 0:
-            return {"ok": False, "error": f"Node {node_id} not found on this canvas"}
-        return {"ok": True, "node_id": node_id}
+        out: dict[str, Any] = {"ok": True, "node_id": node_id}
+        if new_values:
+            out["input_values"] = _values_json(data["input_values_json"])
+        return out
     finally:
         conn.close()
 
@@ -401,60 +508,86 @@ async def post_artifact_to_canvas(
     }
 
 
-def review_node(
-    project_id: int | None, session_id: int | None, args: dict[str, Any]
-) -> dict[str, Any]:
-    """Show the node's prompt and references. Does not queue a job."""
-    node_id = as_int(args.get("node_id"))
-    if node_id is None:
-        return {"ok": False, "error": "node_id is required"}
-    canvas = canvas_for(project_id, session_id)
-    conn = connect()
-    try:
-        row = conn.execute(
-            """
-            SELECT id, title, workflow_id, input_values_json, artifact_path
-            FROM canvas_node
-            WHERE id = ? AND canvas_id = ? AND deleted = 0
-            """,
-            (node_id, canvas["id"]),
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is None:
-        return {"ok": False, "error": f"Node {node_id} not found on this canvas"}
-    try:
-        values = json.loads(row["input_values_json"] or "{}")
-    except json.JSONDecodeError:
-        values = {}
-    if not isinstance(values, dict):
-        values = {}
+def _review_item(conn: Any, canvas_id: int, row: Any) -> dict[str, Any]:
+    values = _values_json(row["input_values_json"])
     prompt = ""
-    for value in values.values():
-        if isinstance(value, str) and len(value.strip()) > len(prompt):
-            prompt = value.strip()
+    prompt_node = _prompt_node_id(conn, as_int(row["workflow_id"]))
+    if prompt_node and isinstance(values.get(prompt_node), str):
+        prompt = values[prompt_node].strip()
+    if not prompt:
+        for value in values.values():
+            if isinstance(value, str) and len(value.strip()) > len(prompt):
+                prompt = value.strip()
     if not prompt:
         prompt = (row["title"] or "").strip()
     media = _media(values)
-    if row["artifact_path"]:
+    if row["artifact_path"] and row["artifact_path"] not in media["images"]:
         media["images"].append(row["artifact_path"])
+    return {
+        "id": int(row["id"]),
+        "entity": "canvas_node",
+        "canvas_id": int(canvas_id),
+        "name": row["title"] or "Node",
+        "prompt": prompt[:8000],
+        **media,
+    }
+
+
+def review_node(
+    project_id: int | None, session_id: int | None, args: dict[str, Any]
+) -> dict[str, Any]:
+    """Show the prompt(s) and references for one or many canvas cards. Does
+    not queue a job: the payload opens a review card and the user presses
+    Generate. Pass node_id (one card) or node_ids (a batch — e.g. 10 images
+    becomes one review card with 10 items)."""
+    ids: list[int] = []
+    raw_ids = args.get("node_ids")
+    if isinstance(raw_ids, list):
+        ids = [value for value in (as_int(item) for item in raw_ids) if value is not None]
+    single = as_int(args.get("node_id"))
+    if single is not None:
+        ids.append(single)
+    # Preserve order, drop duplicates.
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return {"ok": False, "error": "node_id or node_ids is required"}
+    canvas = canvas_for(project_id, session_id)
+    items: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    conn = connect()
+    try:
+        for node_id in ids:
+            row = conn.execute(
+                """
+                SELECT id, type, title, workflow_id, input_values_json, artifact_path
+                FROM canvas_node
+                WHERE id = ? AND canvas_id = ? AND deleted = 0
+                """,
+                (node_id, canvas["id"]),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"Node {node_id} not found on this canvas"}
+            if row["type"] != "workflow" or row["workflow_id"] is None:
+                # Only workflow cards can be generated; the commit skips anything
+                # else, so a text/entity card must not show up in the review card.
+                skipped.append(f"node {node_id} ({row['type']}): not a workflow card")
+                continue
+            items.append(_review_item(conn, int(canvas["id"]), row))
+    finally:
+        conn.close()
+    if not items:
+        detail = f" ({'; '.join(skipped[:3])})" if skipped else ""
+        return {"ok": False, "error": f"No workflow cards to generate.{detail}"}
+    question = (
+        "Review the prompt and the references, then generate."
+        if len(items) == 1
+        else f"Review the {len(items)} prompts and references, then generate."
+    )
     return {
         "ok": True,
         "awaiting_review": True,
         "scope": "render",
-        "question": "Review the prompt and the references, then generate.",
+        "question": question,
         "options": ["Generate", "Revise"],
-        "review": {
-            "kind": "canvas",
-            "items": [
-                {
-                    "id": int(row["id"]),
-                    "entity": "canvas_node",
-                    "canvas_id": int(canvas["id"]),
-                    "name": row["title"] or "Node",
-                    "prompt": prompt[:8000],
-                    **media,
-                }
-            ],
-        },
+        "review": {"kind": "canvas", "items": items},
     }

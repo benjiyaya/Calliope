@@ -39,6 +39,7 @@
 	sizeLabel={data.sizeLabel ?? null}
 	{selected}
 	sourceHandleId="asset"
+	targetHandleId="in"
 	onOpen={() => data.onPreview?.()}
 	onDuplicate={data.onDuplicate}
 	onDelete={data.onDelete}

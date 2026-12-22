@@ -476,6 +476,20 @@
 			const outPath = outputs.find((p) => p && p.trim()) ?? null;
 			if (!outPath) return;
 			const graph = await canvasApi.get(canvasId);
+			// The output card is named after the card it came from (the agent
+			// names batch cards "01 - Okinawa shoreline…"). A prompt snippet is
+			// only the fallback: batch prompts share their opening line, so
+			// every output card read "Editorial fashion photograph, single…"
+			// and looked like a duplicate.
+			const sourceCard = graph.nodes.find(
+				(n) => n.type === 'workflow' && n.job_id === jobId && (n.title ?? '').trim(),
+			);
+			const prompt = String(data?.prompt ?? '').trim();
+			const label = sourceCard
+				? `${(sourceCard.title ?? '').trim()} · #${jobId}`
+				: prompt
+					? `${prompt.slice(0, 48)}${prompt.length > 48 ? '…' : ''} · #${jobId}`
+					: `Job ${jobId} output`;
 			const existing = graph.nodes.find(
 				(n) => (n.type === 'image' || n.type === 'video') && n.job_id === jobId,
 			);
@@ -490,21 +504,13 @@
 					existing.title === `Job ${jobId} output` ||
 					/^Job \d+ output$/.test(existing.title ?? '')
 				) {
-					const prompt = String(data?.prompt ?? '').trim();
-					if (prompt) {
-						const label = `${prompt.slice(0, 48)}${prompt.length > 48 ? '…' : ''} · #${jobId}`;
-						await canvasApi.patchNode(canvasId, existing.id, { title: label });
-						await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
-					}
+					await canvasApi.patchNode(canvasId, existing.id, { title: label });
+					await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
 				}
 				return;
 			}
 			const isVideo = /\.(mp4|webm)$/i.test(outPath);
 			const kind = isVideo ? 'video' : 'image';
-			const prompt = String(data?.prompt ?? '').trim();
-			const label = prompt
-				? `${prompt.slice(0, 48)}${prompt.length > 48 ? '…' : ''} · #${jobId}`
-				: `Job ${jobId} output`;
 			await canvasApi.createNode(canvasId, {
 				type: kind,
 				title: label,
@@ -815,10 +821,12 @@
 		outline-offset: 2px;
 	}
 	.chat-expand {
+		/* Below the canvas top bar (43px, z-index 21): at top:14 the pill was
+		   painted underneath the bar and could not be seen or clicked. */
 		position: absolute;
 		right: 14px;
-		top: 14px;
-		z-index: 5;
+		top: 55px;
+		z-index: 22;
 		padding: 8px 14px;
 		font-size: 12px;
 		font-weight: 600;

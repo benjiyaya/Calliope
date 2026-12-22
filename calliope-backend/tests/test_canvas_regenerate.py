@@ -149,3 +149,53 @@ def test_composer_effort_is_stored_and_passed(client, monkeypatch):
             break
         time.sleep(0.05)
     assert seen.get("thinking") == "low"
+
+
+def test_regenerate_moves_the_workflow_card_tracking_to_the_new_job(client):
+    """The workflow card's job_id follows a regenerate so its output wire moves."""
+    pid = client.post("/api/projects", json={"title": "RegenLink", "idea": "x"}).json()["id"]
+    canvas_id = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        workflow_id = _workflow(conn)
+    finally:
+        conn.close()
+    card = client.post(
+        f"/api/canvas/{canvas_id}/nodes",
+        json={"type": "workflow", "title": "Card", "workflow_id": workflow_id},
+    ).json()
+    artifact = client.post(
+        f"/api/canvas/{canvas_id}/nodes",
+        json={
+            "type": "image",
+            "title": "out",
+            "workflow_id": workflow_id,
+            "job_id": 501,
+            "status": "done",
+            "artifact_path": "E:/x/out.png",
+            "input_values_json": json.dumps({"10": "old prompt"}),
+        },
+    ).json()
+    conn = get_db(config_module.settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE canvas_node SET job_id = 501, status = 'done' WHERE id = ?", (card["id"],)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    res = client.post(
+        f"/api/canvas/{canvas_id}/nodes/{artifact['id']}/regenerate",
+        json={"prompt": "new prompt"},
+    )
+    assert res.status_code == 200, res.text
+    new_job = res.json()["job"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT job_id, status FROM canvas_node WHERE id = ?", (card["id"],)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["job_id"] == new_job
+    assert row["status"] == "pending"

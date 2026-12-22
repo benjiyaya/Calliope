@@ -29,7 +29,7 @@
 		anchor: { x: number; y: number; w: number; h: number } | null;
 		viewport: { w: number; h: number };
 		onClose: () => void;
-		onGenerate: (node: DockNode) => void;
+		onGenerate: (node: DockNode, prompt: string) => void;
 		onRegenerate: (node: DockNode, prompt: string) => void;
 		onSendToAgent: (prompt: string) => void;
 		onPreview?: (node: DockNode) => void;
@@ -151,7 +151,7 @@
 					class="cv-btn primary"
 					data-testid="dock-generate"
 					disabled={node.busy || node.status === 'running'}
-					onclick={() => onGenerate(node)}
+					onclick={() => onGenerate(node, draft.trim())}
 				>
 					{node.busy || node.status === 'running' ? t('canvas.running') : t('canvas.generate')}
 				</button>

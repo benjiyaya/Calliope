@@ -150,6 +150,7 @@ async def dispatch(
                 before = empty_story_fingerprint(run.project_id)
         if result.paused:
             call.status = "blocked"
+            call.blocked_kind = result.paused_kind
             return call, []
         after = fingerprint(run.project_id, grant, run.session_id)
         created: list[dict[str, Any]] = []

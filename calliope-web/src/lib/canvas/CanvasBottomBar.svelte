@@ -1,17 +1,16 @@
 <script lang="ts">
 	/**
-	 * Canvas bottom bar: select / hand tool, zoom popover (slider, presets, Fit,
-	 * minimap toggle) and auto-layout. Floating over the pane (bottom-left).
+	 * Canvas bottom bar: zoom popover (slider, presets, Fit, minimap toggle) and
+	 * auto-layout. Floating over the pane (bottom-left). Panning is always on
+	 * (drag pans, wheel zooms, click selects) — there is no tool toggle.
 	 */
 	import { t } from '$lib/i18n.svelte';
 
 	interface Props {
 		zoom: number;
-		panMode: 'select' | 'hand';
 		minimap: boolean;
 		tidying: boolean;
 		nodeCount: number;
-		onPanMode: (mode: 'select' | 'hand') => void;
 		onZoom: (zoom: number) => void;
 		onZoomStep: (dir: 1 | -1) => void;
 		onFit: () => void;
@@ -21,11 +20,9 @@
 
 	let {
 		zoom,
-		panMode,
 		minimap,
 		tidying,
 		nodeCount,
-		onPanMode,
 		onZoom,
 		onZoomStep,
 		onFit,
@@ -41,23 +38,6 @@
 </script>
 
 <div class="cv-bottombar" role="toolbar" aria-label={t('canvas.bottomBar')} data-testid="canvas-bottom-bar">
-	<div class="cv-bb-group">
-		<button
-			type="button"
-			class:active={panMode === 'select'}
-			title={t('canvas.toolSelect')}
-			aria-label={t('canvas.toolSelect')}
-			onclick={() => onPanMode('select')}>▣</button
-		>
-		<button
-			type="button"
-			class:active={panMode === 'hand'}
-			title={t('canvas.toolHand')}
-			aria-label={t('canvas.toolHand')}
-			onclick={() => onPanMode('hand')}>✥</button
-		>
-	</div>
-	<span class="cv-bb-sep"></span>
 	<div class="cv-bb-group">
 		<button type="button" title={t('canvas.zoomOut')} aria-label={t('canvas.zoomOut')} onclick={() => onZoomStep(-1)}>−</button>
 		<button type="button" class="cv-bb-zoom" title={t('canvas.zoomMenu')} onclick={() => (zoomOpen = !zoomOpen)}>

@@ -73,6 +73,25 @@
 		slideleft: 'editor.transition.slideleft',
 	};
 
+	// Right-click menu on a video clip (Upscale with RTX VSR / duplicate / delete).
+	let clipMenu = $state<{ clipId: string; x: number; y: number } | null>(null);
+
+	function openClipMenu(event: MouseEvent, clip: EditorTimelineClip): void {
+		if (clip.kind !== 'video') return;
+		event.preventDefault();
+		event.stopPropagation();
+		editor.selectClip(clip.id);
+		clipMenu = {
+			clipId: clip.id,
+			x: Math.min(event.clientX, window.innerWidth - 220),
+			y: Math.min(event.clientY, window.innerHeight - 140),
+		};
+	}
+
+	function closeClipMenu(): void {
+		clipMenu = null;
+	}
+
 	// ── element refs ────────────────────────────────────────────────────
 
 	let scrollEl: HTMLDivElement | null = null;
@@ -395,6 +414,25 @@
 		};
 		window.addEventListener('keydown', onKeyDown);
 		return () => window.removeEventListener('keydown', onKeyDown);
+	});
+
+	// Close the clip context menu on outside pointerdown / Escape.
+	$effect(() => {
+		if (!clipMenu) return;
+		const onDown = (event: PointerEvent) => {
+			const target = event.target as HTMLElement | null;
+			if (target?.closest('.ve-clip-menu')) return;
+			closeClipMenu();
+		};
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') closeClipMenu();
+		};
+		window.addEventListener('pointerdown', onDown, true);
+		window.addEventListener('keydown', onKey);
+		return () => {
+			window.removeEventListener('pointerdown', onDown, true);
+			window.removeEventListener('keydown', onKey);
+		};
 	});
 
 	// ── pointer gestures ────────────────────────────────────────────────
@@ -930,6 +968,7 @@
 							style:left="{leftPx}px"
 							style:width="{widthPx}px"
 							onpointerdown={(e) => startClipDrag(e, clip, 'move')}
+							oncontextmenu={(e) => openClipMenu(e, clip)}
 							ondblclick={(e) => seekToStart(e, clip.startSec)}
 							onkeydown={(e) => selectClipByKey(e, clip.id)}
 							title="{clipLabel(clip)} · {clip.durationSec.toFixed(1)}s"
@@ -1147,6 +1186,60 @@
 			<div class="otv-ve-playhead-line" bind:this={playheadLineEl} aria-hidden="true"></div>
 		</div>
 	</div>
+
+	{#if clipMenu}
+		<div
+			class="ve-clip-menu"
+			role="menu"
+			data-testid="clip-context-menu"
+			style:left="{clipMenu.x}px"
+			style:top="{clipMenu.y}px"
+		>
+			<button
+				type="button"
+				role="menuitem"
+				data-testid="clip-menu-upscale"
+				onclick={() => {
+					const id = clipMenu?.clipId;
+					closeClipMenu();
+					if (id) editor.openUpscale(id);
+				}}
+			>
+				<Icon name="sparkle" size={13} />
+				<span>{t('editor.upscale.menu')}</span>
+			</button>
+			<button
+				type="button"
+				role="menuitem"
+				onclick={() => {
+					const id = clipMenu?.clipId;
+					closeClipMenu();
+					if (id) {
+						editor.selectClip(id);
+						editor.duplicateSelection();
+					}
+				}}
+			>
+				<Icon name="copy" size={13} />
+				<span>{t('editor.duplicate')}</span>
+			</button>
+			<button
+				type="button"
+				role="menuitem"
+				onclick={() => {
+					const id = clipMenu?.clipId;
+					closeClipMenu();
+					if (id) {
+						editor.selectClip(id);
+						editor.deleteSelection();
+					}
+				}}
+			>
+				<Icon name="trash" size={13} />
+				<span>{t('editor.delete')}</span>
+			</button>
+		</div>
+	{/if}
 </div>
 
 <style>
@@ -1192,5 +1285,37 @@
 	.otv-ve-tb-btn[aria-pressed='true'] {
 		background: color-mix(in srgb, var(--otv-accent) 14%, transparent);
 		color: var(--otv-accent);
+	}
+
+	.ve-clip-menu {
+		position: fixed;
+		z-index: 300;
+		min-width: 208px;
+		display: flex;
+		flex-direction: column;
+		padding: 4px;
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		border-radius: 10px;
+		box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+	}
+	.ve-clip-menu button {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		height: auto;
+		padding: 7px 10px;
+		border: 0;
+		border-radius: 7px;
+		background: transparent;
+		color: var(--text-primary);
+		font: inherit;
+		font-size: 12.5px;
+		text-align: left;
+		cursor: pointer;
+	}
+	.ve-clip-menu button:hover {
+		background: var(--bg-surface);
 	}
 </style>

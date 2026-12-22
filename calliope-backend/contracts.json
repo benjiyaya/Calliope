@@ -47,6 +47,7 @@
     "plan/created",
     "question/answered",
     "question/asked",
+    "review/confirmed",
     "steering/message",
     "task/end",
     "task/start",

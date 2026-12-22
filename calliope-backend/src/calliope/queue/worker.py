@@ -58,6 +58,26 @@ def _is_leaky_input(inp: dict[str, Any]) -> bool:
     )
 
 
+def _settle_canvas_node(job_id: int, status: str) -> None:
+    """Flip the workflow card tracking this job out of 'pending'.
+
+    Both the canvas agent review commit and the manual run stamp the card
+    ``status = 'pending'`` + ``job_id``; nothing else cleared it, so the card
+    showed a "running" pill and its Run button stayed disabled forever after
+    the job finished (or failed).
+    """
+    conn = get_db(config.settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE canvas_node SET status = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE job_id = ? AND type = 'workflow' AND status = 'pending'",
+            (status, job_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _is_media_input(inp: dict[str, Any]) -> bool:
     return (
         normalize_input_role(inp.get("role")) in _MEDIA_ROLES
@@ -214,6 +234,7 @@ class QueueWorker:
                 try:
                     outputs = await self._run_job(job)
                     queue_manager.mark_done(job["id"], outputs)
+                    _settle_canvas_node(job["id"], "done")
                     if job["kind"] == "export":
                         self._mark_project_completed(job["project_id"])
                     # Prompt snippet for canvas artifact labels. clip_id tells
@@ -254,6 +275,7 @@ class QueueWorker:
                     # Emit job.failed with cancelled=True so the UI flips the
                     # node card and the user sees the stop took effect.
                     logger.info("Job %s cancelled by user", job["id"])
+                    _settle_canvas_node(job["id"], "idle")
                     await event_bus.publish(
                         "job.failed",
                         {
@@ -268,6 +290,7 @@ class QueueWorker:
                 except Exception as exc:
                     logger.exception("Job %s failed", job["id"])
                     queue_manager.mark_failed(job["id"], str(exc))
+                    _settle_canvas_node(job["id"], "failed")
                     await event_bus.publish(
                         "job.failed",
                         {
@@ -293,6 +316,12 @@ class QueueWorker:
             # Export stitches local clips with ffmpeg — never touches ComfyUI,
             # and dry-run writes an mp4 placeholder (not the default PNG).
             return await run_export(job, payload, event_bus, dry_run=use_dry)
+
+        if kind == "upscale":
+            # RTX VSR runs locally (ffmpeg + NVIDIA VFX SDK) — never touches ComfyUI.
+            from calliope.upscale.runner import run_upscale
+
+            return await run_upscale(job, payload, event_bus, dry_run=use_dry)
 
         if use_dry:
             return await self._dry_run(job, payload)
@@ -590,6 +619,8 @@ class QueueWorker:
         kind = job.get("kind") or "job"
         if kind == "export":
             return "Export film"
+        if kind == "upscale":
+            return "RTX VSR upscale"
         conn = get_db(config.settings.db_path)
         try:
             if payload.get("character_id"):

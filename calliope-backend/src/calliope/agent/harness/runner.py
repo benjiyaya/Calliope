@@ -391,7 +391,7 @@ class Runner:
         content = json.dumps(result)[:2000]
         conn = get_db(settings.db_path)
         try:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO agent_messages
                     (session_id, role, content, tool_name, tool_args_json, tool_result_json)
@@ -400,6 +400,7 @@ class Runner:
                 (session_id, content, name, json.dumps(args), json.dumps(result)),
             )
             conn.commit()
+            message_id = int(cur.lastrowid)
         finally:
             conn.close()
         session_log.append_event(
@@ -415,6 +416,27 @@ class Runner:
                 # name — the sink's role is the only source of truth here.
                 "agent_name": sink_role,
             },
+        )
+        # Publish the persisted row like any chat message: the live chat
+        # derives the ask_user question card and the generation review card
+        # from the message stream, so a tool result that never arrives as
+        # agent.message left the card invisible until a page refresh.
+        await self._publish_message(
+            {
+                "id": message_id,
+                "session_id": session_id,
+                "role": "tool",
+                "content": content,
+                "agent_name": sink_role,
+                "tool_name": name,
+                "tool_args": args,
+                "tool_result": result,
+                "status": None,
+                "reasoning": None,
+                "mentions": [],
+                "attachments": [],
+                "created_at": None,
+            }
         )
         await event_bus.publish(
             "agent.tool",

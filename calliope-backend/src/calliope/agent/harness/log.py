@@ -18,6 +18,10 @@ MEMORY_SAVED = "memory/saved"
 # shell is what guards check via has_structured_approval.
 QUESTION_ASKED = "question/asked"
 QUESTION_ANSWERED = "question/answered"
+# A generation review was confirmed (user pressed Generate). Marks the matching
+# awaiting-review tool row as consumed so the card does not come back after a
+# page reload and queue the same jobs a second time.
+REVIEW_CONFIRMED = "review/confirmed"
 
 _CHAT_TYPES = {
     "user/message": "user",
@@ -138,9 +142,94 @@ def backfill_from_messages(session_id: int) -> None:
         conn.close()
 
 
+def conversation_context(
+    session_id: int,
+    *,
+    current_goal: str | None = None,
+    limit: int = 8,
+    max_chars: int = 2400,
+) -> str:
+    """Recent chat turns for a subagent that starts a fresh transcript.
+
+    Rebuilt from the event log (user/message + assistant/message). The current
+    turn's own user message — appended by the runner before the turn runs — is
+    excluded by ``current_goal`` so it is not repeated inside the system
+    prompt. Mentions the user attached to earlier messages stay visible (a
+    workflow id picked once remains available to later turns).
+    """
+    events = read_events(session_id)
+    if current_goal is not None:
+        goal = current_goal.strip()
+        for index in range(len(events) - 1, -1, -1):
+            event = events[index]
+            if event.type == "user/message":
+                if str(event.data.get("content") or "").strip() == goal:
+                    events = events[:index]
+                break
+    lines: list[str] = []
+    for event in reversed(events):
+        if event.type not in ("user/message", "assistant/message", "steering/message"):
+            continue
+        text = str(event.data.get("content") or "").strip()
+        if not text:
+            continue
+        if event.type == "assistant/message":
+            lines.append(f"Assistant: {text[:400]}")
+        elif event.type == "steering/message":
+            # Mid-turn steering is a user instruction too — the next turn must
+            # know about it (mirrored rows in the UI, never in this context).
+            lines.append(f"User (steered mid-turn): {text[:600]}")
+        else:
+            tags: list[str] = []
+            for mention in event.data.get("mentions") or []:
+                if not isinstance(mention, dict):
+                    continue
+                if mention.get("type", "workflow") != "workflow" or mention.get("id") is None:
+                    continue
+                tags.append(
+                    f'workflow_id={mention["id"]} name="{mention.get("name") or ""}"'
+                    f" kind={mention.get('kind') or 'image'}"
+                )
+            suffix = f" [mentions: {'; '.join(tags)}]" if tags else ""
+            lines.append(f"User: {text[:600]}{suffix}")
+        if len(lines) >= limit:
+            break
+    if not lines:
+        return ""
+    lines.reverse()
+    while len(lines) > 1 and sum(len(line) for line in lines) > max_chars:
+        lines.pop(0)
+    header = (
+        "[Earlier in this chat \u2014 oldest first. These decisions stand; do not ask "
+        "the user to repeat them.]"
+    )
+    return header + "\n" + "\n".join(lines)
+
+
+def _review_item_keys(items: Any) -> list[str]:
+    keys: list[str] = []
+    for item in items or []:
+        if isinstance(item, dict) and item.get("id") is not None:
+            keys.append(f"{item.get('entity')}:{item.get('id')}")
+    return sorted(keys)
+
+
 def derive_chat_rows(events: list[Event]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for event in events:
+        if event.type == REVIEW_CONFIRMED:
+            # Consume the newest open review with the same item set: the card
+            # stays hidden after a reload because the row no longer awaits review.
+            wanted = sorted(str(k) for k in event.data.get("keys") or [])
+            for row in reversed(rows):
+                result = row.get("tool_result")
+                if not isinstance(result, dict) or not result.get("awaiting_review"):
+                    continue
+                items = (result.get("review") or {}).get("items") or []
+                if _review_item_keys(items) == wanted:
+                    row["tool_result"] = {**result, "awaiting_review": False, "confirmed": True}
+                    break
+            continue
         role = _CHAT_TYPES.get(event.type)
         if role is None:
             continue

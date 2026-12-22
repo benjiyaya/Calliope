@@ -11,6 +11,7 @@
 	 * graph projection/sync (drag-defer + viewport persistence in graph.svelte.ts),
 	 * node/edge mutations and selection.
 	 */
+	import { untrack } from 'svelte';
 	import { toStore } from 'svelte/store';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { goto } from '$app/navigation';
@@ -39,7 +40,7 @@
 		type Job,
 	} from '$lib/api';
 	import type { WorkflowOption } from '$lib/agentComposer';
-	import { clipPresentation, currentClipPaths, storyEdges } from '$lib/canvas/storyEdges';
+	import { clipPresentation, currentClipPaths, outputEdges, storyEdges } from '$lib/canvas/storyEdges';
 	import EntityNode from '$lib/canvas/EntityNode.svelte';
 	import ArtifactNodeComp from '$lib/canvas/ArtifactNode.svelte';
 	import WorkflowNode from '$lib/canvas/WorkflowNode.svelte';
@@ -150,8 +151,6 @@
 	let viewH = $state(700);
 	let drawer = $state<DrawerId | null>(null);
 	let minimap = $state(true);
-	let panMode = $state<'select' | 'hand'>('select');
-	let spaceDown = $state(false);
 	let tidying = $state(false);
 	let addBusy = $state(false);
 	let busy = $state(false);
@@ -237,9 +236,9 @@
 		await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
 	}
 
-	async function runWorkflowNode(nodeId: number) {
+	async function runWorkflowNode(nodeId: number, prompt?: string) {
 		try {
-			await canvasApi.runNode(canvasId, nodeId);
+			await canvasApi.runNode(canvasId, nodeId, prompt);
 			toast.success(t('canvas.runQueued'));
 			await refreshGraph();
 			await client.invalidateQueries({ queryKey: ['agent-project-jobs'] });
@@ -548,17 +547,35 @@
 		const items = $assetsQuery.data?.items ?? [];
 		const scenes = $scenesQuery.data?.scenes ?? [];
 		const jobList = jobs;
+		const jobById = new Map<number, (typeof jobList)[number]>();
+		for (const job of jobList) jobById.set(job.id, job);
 		const nodeRunning = new Map<number, boolean>();
+		const nodeStatus = new Map<number, string | undefined>();
 		for (const n of persisted.nodes) {
-			const tracked = n.job_id != null ? jobList.find((j) => j.id === n.job_id) : undefined;
-			nodeRunning.set(
-				n.id,
-				tracked ? tracked.status === 'running' || tracked.status === 'pending' : false,
-			);
+			const tracked = n.job_id != null ? jobById.get(n.job_id) : undefined;
+			const live = tracked
+				? tracked.status === 'running' || tracked.status === 'pending'
+				: false;
+			nodeRunning.set(n.id, live);
+			// A card whose job already settled must stop showing "running" even
+			// when the stored status was never flipped (older runs, cancelled
+			// jobs): the job list is the authority while it knows the job.
+			let status: string | undefined = live ? 'running' : n.status;
+			if (!live && tracked) {
+				if (tracked.status === 'done' || tracked.status === 'failed') status = tracked.status;
+				else if (tracked.status === 'cancelled') status = 'idle';
+			}
+			nodeStatus.set(n.id, status);
 		}
 		const liveClipPaths = currentClipPaths(scenes);
+		// Rebuilt node objects otherwise drop the `selected` flag, so a graph
+		// refetch (e.g. after a drag persists its position) cleared the
+		// selection and closed the param dock. Untracked: the effect must not
+		// re-run on selection changes.
+		const selectedNow = untrack(() => new Set(selectedServerIds));
 		edges = [
 			...storyEdges(persisted.nodes, scenes),
+			...outputEdges(persisted.nodes),
 			...storedFlowEdges(persisted.edges, (edge) => void deleteEdgeById(edge.id)),
 		];
 		nodes = persisted.nodes
@@ -584,6 +601,7 @@
 						id: `cn-${n.id}`,
 						type: 'stage' as const,
 						position: { x: n.x, y: n.y },
+						selected: selectedNow.has(n.id),
 						data: {
 							canvasNodeId: n.id,
 							compositionId: compId,
@@ -601,6 +619,12 @@
 				if (n.type === 'workflow') {
 					const workflowName =
 						workflows.find((w) => w.id === n.workflow_id)?.name ?? n.title ?? 'Workflow';
+					let storedValues: Record<string, unknown> = {};
+					try {
+						storedValues = JSON.parse(n.input_values_json || '{}') as Record<string, unknown>;
+					} catch {
+						storedValues = {};
+					}
 					const roles = persisted.edges
 						.filter((e) => e.dst_node_id === n.id && e.kind === 'data')
 						.map((e) => e.dst_role ?? '');
@@ -608,11 +632,16 @@
 						id: `cn-${n.id}`,
 						type: 'workflow' as const,
 						position: { x: n.x, y: n.y },
+						selected: selectedNow.has(n.id),
 						data: {
 							canvasNodeId: n.id,
-							title: workflowName,
+							// The card's own title (agent-created cards carry the scene
+							// name); the workflow name is shown as the secondary line.
+							title: (n.title ?? '').trim() || workflowName,
+							workflowName,
 							workflowId: n.workflow_id ?? 0,
-							status: nodeRunning.get(n.id) ? 'running' : n.status,
+							prompt: longestText(storedValues),
+							status: nodeStatus.get(n.id),
 							roles: roles.filter((r) => r.length > 0),
 							busy: nodeRunning.get(n.id) === true,
 							onRun: () => void runWorkflowNode(n.id),
@@ -642,12 +671,13 @@
 						id: `cn-${n.id}`,
 						type: n.type,
 						position: { x: n.x, y: n.y },
+						selected: selectedNow.has(n.id),
 						data: {
 							canvasNodeId: n.id,
 							title: n.title ?? 'Artifact',
 							artifactPath: n.artifact_path,
 							kind: n.type,
-							status: nodeRunning.get(n.id) ? 'running' : n.status,
+							status: nodeStatus.get(n.id),
 							prompt,
 							workflowId,
 							references,
@@ -675,6 +705,7 @@
 					id: `cn-${n.id}`,
 					type: 'entity' as const,
 					position: { x: n.x, y: n.y },
+					selected: selectedNow.has(n.id),
 					data: {
 						canvasNodeId: n.id,
 						entityType: n.entity_type as 'character' | 'location' | 'item' | 'scene' | 'clip',
@@ -1121,11 +1152,6 @@
 			if (isTyping(e.target)) return;
 			const mod = e.metaKey || e.ctrlKey;
 			const key = e.key.toLowerCase();
-			if (e.code === 'Space' && !e.repeat) {
-				spaceDown = true;
-				e.preventDefault();
-				return;
-			}
 			if (key === 'escape') {
 				contextMenu = null;
 				quickConnect = null;
@@ -1190,17 +1216,10 @@
 				return;
 			}
 			if (mod) return;
-			if (key === 'v') panMode = 'select';
-			else if (key === 'h') panMode = 'hand';
-		};
-		const onKeyUp = (e: KeyboardEvent) => {
-			if (e.code === 'Space') spaceDown = false;
 		};
 		window.addEventListener('keydown', onKeyDown);
-		window.addEventListener('keyup', onKeyUp);
 		return () => {
 			window.removeEventListener('keydown', onKeyDown);
-			window.removeEventListener('keyup', onKeyUp);
 		};
 	});
 
@@ -1302,8 +1321,7 @@
 	bind:this={containerEl}
 	bind:clientWidth={viewW}
 	bind:clientHeight={viewH}
-	class="flow-panel"
-	class:pan-hand={panMode === 'hand' || spaceDown}
+	class="flow-panel pan-hand"
 	onpointermove={(e) => {
 		pointer = { x: e.clientX, y: e.clientY };
 	}}
@@ -1357,7 +1375,7 @@
 			maxZoom={4}
 			{initialViewport}
 			fitView={initialViewport === undefined}
-			panOnDrag={panMode === 'hand' || spaceDown}
+			panOnDrag={true}
 			onnodedragstart={onNodeDragStart}
 			onnodedragstop={onNodeDragStop}
 			deleteKey={['Backspace', 'Delete']}
@@ -1407,11 +1425,9 @@
 
 		<CanvasBottomBar
 			zoom={viewport.zoom}
-			{panMode}
 			{minimap}
 			{tidying}
 			nodeCount={nodes.length}
-			onPanMode={(mode) => (panMode = mode)}
 			onZoom={setZoom}
 			onZoomStep={zoomStep}
 			onFit={fitView}
@@ -1433,7 +1449,7 @@
 			anchor={dockAnchor}
 			viewport={{ w: viewW, h: viewH }}
 			onClose={clearSelection}
-			onGenerate={(node) => void runWorkflowNode(node.canvasNodeId)}
+			onGenerate={(node, prompt) => void runWorkflowNode(node.canvasNodeId, prompt)}
 			onRegenerate={(node, prompt) => void regenerateCard(node.canvasNodeId, prompt)}
 			onSendToAgent={(prompt) => onSendToAgent(prompt)}
 			onPreview={dockPreview}

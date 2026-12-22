@@ -18,6 +18,7 @@
 	import EditorInspector from './EditorInspector.svelte';
 	import EditorTimeline from './EditorTimeline.svelte';
 	import EditorSaveStatus from './EditorSaveStatus.svelte';
+	import UpscaleDialog from './UpscaleDialog.svelte';
 	import { t } from '$lib/i18n.svelte';
 	import { progressFor } from '$lib/jobProgress';
 	import { clampNum } from '$lib/editor/timelineUtils';
@@ -302,6 +303,12 @@
 		caption={`${timeline.aspectRatio} · ${timeline.resolution} · ${timeline.fps}fps`}
 		onClose={() => (previewCut = false)}
 	/>
+{/if}
+
+{#if editor.upscaleTarget}
+	{#key editor.upscaleTarget.path}
+		<UpscaleDialog {editor} />
+	{/key}
 {/if}
 
 <style>

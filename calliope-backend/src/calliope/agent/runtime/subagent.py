@@ -68,6 +68,8 @@ class SubagentResult:
     tools_ran: list[str] = field(default_factory=list)
     finished: bool = False
     paused: bool = False
+    # 'review' (awaiting_review payload) or 'input' (ask_user awaiting_input).
+    paused_kind: str | None = None
     # Set when create_project links this chat. The coordinator adopts it
     # before the next fingerprint, so later calls write into the new project.
     linked_project_id: int | None = None
@@ -124,11 +126,13 @@ async def run_subagent(
     tools_ran: list[str] = []
     linked_project_id: int | None = None
     waiting = False
+    pause_kind: str | None = None
     granted = GRANTS.get(grant, GRANTS["script"])
     if history:
         messages = list(history)
     else:
         from calliope.agent.capabilities.memory import recall_text
+        from calliope.agent.harness.log import conversation_context
 
         system = prompt_for(grant)
         if grant != "shot":
@@ -140,6 +144,16 @@ async def run_subagent(
         remembered = recall_text(project_id)
         if remembered:
             system = f"{system}\n\n{remembered}"
+        # Multi-turn continuity: every grant starts with the recent chat turns
+        # (user + assistant lines, workflow mentions kept) so follow-ups like
+        # "so?" or "create image only" know what the user asked before.
+        earlier = (
+            conversation_context(session_id, current_goal=goal)
+            if session_id is not None
+            else ""
+        )
+        if earlier:
+            system = f"{system}\n\n{earlier}"
         hardening = (settings.agent_hardening_prompt or "").strip()
         if hardening:
             # Operator-editable hardening rules render LAST — the final word
@@ -239,6 +253,7 @@ async def run_subagent(
                 )
                 if result.get("awaiting_review") or result.get("awaiting_input"):
                     waiting = True
+                    pause_kind = "review" if result.get("awaiting_review") else "input"
                     break
             if waiting:
                 return SubagentResult(
@@ -246,6 +261,7 @@ async def run_subagent(
                     tools_ran=tools_ran,
                     finished=False,
                     paused=True,
+                    paused_kind=pause_kind,
                     linked_project_id=linked_project_id,
                     transcript=list(messages),
                 )

@@ -171,6 +171,12 @@ export function computeExportSignature(timeline: EditorTimelineState): string {
 	]);
 }
 
+export interface UpscaleTarget {
+	clipId: string;
+	path: string;
+	label: string;
+}
+
 export function createEditorStore(projectId: number) {
 	let doc = $state<EditorTimelineState>(emptyDoc());
 	let updatedAt = $state<string | null>(null);
@@ -191,6 +197,7 @@ export function createEditorStore(projectId: number) {
 	let snapEnabled = $state(true);
 	let timelineHeight = $state(296);
 	let mediaTarget = $state<U.MediaTarget | null>(null);
+	let upscaleTarget = $state<UpscaleTarget | null>(null);
 	let binTab = $state<MediaBinTab>('clips');
 	let missingSources = $state<string[]>([]);
 
@@ -519,6 +526,37 @@ export function createEditorStore(projectId: number) {
 
 	// ── media bin / adding ────────────────────────────────────────────
 
+	/** Open the RTX VSR upscale dialog for a video clip (right-click / inspector). */
+	function openUpscale(clipId: string): void {
+		const clip = doc.clips.find((c) => c.id === clipId);
+		if (!clip || clip.track !== 'video' || clip.kind !== 'video') return;
+		selectClip(clipId);
+		upscaleTarget = { clipId, path: clip.assetPath, label: clip.label };
+	}
+
+	function closeUpscale(): void {
+		upscaleTarget = null;
+	}
+
+	/** Point every timeline clip that uses oldPath at the upscaled file.
+	 * VSR preserves frame count, fps, duration and audio, so trims and
+	 * transitions stay valid. One undo entry. Returns clips changed. */
+	function replaceClipAsset(oldPath: string, newPath: string): number {
+		let changed = 0;
+		const clips = doc.clips.map((clip) => {
+			if (clip.assetPath !== oldPath) return clip;
+			changed += 1;
+			return {
+				...clip,
+				assetPath: newPath,
+				thumbnailUrl: `${assetUrl(newPath)}#t=0.1`,
+			};
+		});
+		if (changed === 0) return 0;
+		setTimeline({ ...doc, clips });
+		return changed;
+	}
+
 	function requestAddMedia(target: U.MediaTarget | null): void {
 		mediaTarget = target;
 		if (target) {
@@ -834,6 +872,9 @@ export function createEditorStore(projectId: number) {
 		get mediaTarget() {
 			return mediaTarget;
 		},
+		get upscaleTarget() {
+			return upscaleTarget;
+		},
 		set mediaTarget(value: U.MediaTarget | null) {
 			mediaTarget = value;
 		},
@@ -920,6 +961,9 @@ export function createEditorStore(projectId: number) {
 		setKeepClipAudio,
 		// media
 		requestAddMedia,
+		openUpscale,
+		closeUpscale,
+		replaceClipAsset,
 		setBinTab,
 		addMedia,
 		probeSources,

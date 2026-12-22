@@ -45,6 +45,31 @@ _PROJECT = re.compile(
     r"|\bnew (film|project)\b",
     re.I,
 )
+# "create image only, I don't need project" must not read as project
+# creation: a negated project mention clears the create-project cue.
+_PROJECT_NEGATED = re.compile(
+    r"\b(?:don'?t|do not|doesn'?t)\s+(?:need|want|use|create|make)\b[^.!?\n]{0,20}\bprojects?\b"
+    r"|\b(?:no need (?:for )?|without (?:a |any )?|no )projects?\b"
+    r"|\bnot (?:a |linked to a )?project\b",
+    re.I,
+)
+
+
+def _wants_project(text: str) -> bool:
+    """Project-creation intent. A negated project mention is not one."""
+    body = text or ""
+    if re.search(
+        r"\b(story idea|from (this|an) idea|project creation|through the script)\b",
+        body,
+        re.I,
+    ):
+        return True
+    create = re.search(
+        r"\b(create|start|make)\b.{0,40}\b(project|film)\b|\bnew (film|project)\b",
+        body,
+        re.I,
+    )
+    return bool(create) and not bool(_PROJECT_NEGATED.search(body))
 _ASSETS = re.compile(
     r"\b(portrait|sheet|reference image)s?\b"
     r"|\bgenerate\b.+\b(character|location|item)s?\b.+\bimage\b"
@@ -182,7 +207,10 @@ def schedule(goal: str, origin: str = "chat") -> list[_CallPlan]:
         tool = _shot_tool(text)
         return [_CallPlan("shot", tool is not None, tool)]
     plans: list[_CallPlan] = []
-    project = bool(_PROJECT.search(text))
+    project = _wants_project(text)
+    # A negated project mention is not a story cue either ("I don't need
+    # project" must not schedule a story read just for the word "project").
+    cue_text = _PROJECT_NEGATED.sub(" ", text)
     render = bool(_RENDER.search(text) and _RENDER_TARGET.search(text))
     preview = bool(_PREVIEW.search(text) and _RENDER_TARGET.search(text))
     # Status question → read plan. The question word must lead the imperative
@@ -207,7 +235,9 @@ def schedule(goal: str, origin: str = "chat") -> list[_CallPlan]:
         _append(plans, _CallPlan("script", True, "generate_script"))
     elif story_tool is not None and not scene_from_beat:
         _append(plans, _CallPlan("story", True, story_tool))
-    elif _STORY.search(text) and not script_selected:
+    elif _STORY.search(cue_text) and not script_selected and not _WORKFLOW_MENTION.search(text):
+        # A workflow-mention message is a canvas request: the word "idea" (or
+        # "story") in its prompt prose must not add a story read.
         _append(plans, _CallPlan("story", False, None))
     if script_selected and not project:
         _append(plans, _CallPlan("script", script_tool is not None, script_tool))
@@ -312,24 +342,33 @@ async def handle(
         # when the session is linked, canvas tools when it is sandbox. The
         # reply streams like any other call; its sentence is the model's own.
         plans = [_CallPlan("story" if linked else "canvas", False, None, chat=True)]
-    creating = bool(_PROJECT.search(goal or ""))
+    creating = _wants_project(goal or "")
     # Canvas calls work on the sandbox canvas (get-or-create, keyed by the
     # session) — every other grant needs a linked project (story may create
     # one via create_project).
     needs_project = any(plan.grant != "canvas" for plan in plans)
     if origin != "scene" and needs_project and not linked and not creating:
-        write = requires_scene_write(goal)
-        if write:
-            text = "Scene was not created. This chat is not linked to a project."
+        # A sandbox chat can still act on the canvas: a @workflow mention
+        # names a canvas call even when the same sentence trips a
+        # project-scoped cue ("use the idea ..." → story read). Keep the
+        # canvas plans and drop the rest instead of refusing the whole turn.
+        canvas_plans = [plan for plan in plans if plan.grant == "canvas"]
+        if canvas_plans:
+            plans = canvas_plans
         else:
-            text = "This chat is not linked to a project."
-        await _emit(
-            on_plan,
-            [{"role": "script", "goal": goal, "status": "pending"}],
-            "This chat is not linked to a project.",
-        )
-        await _emit(on_task, 0, "failed", "script")
-        return TurnResult(text=text, call=None, task_status="failed")
+            write = requires_scene_write(goal)
+            if write:
+                text = "Scene was not created. This chat is not linked to a project."
+            else:
+                text = "This chat is not linked to a project."
+            role = plans[0].grant if plans else "canvas"
+            await _emit(
+                on_plan,
+                [{"role": role, "goal": goal, "status": "pending"}],
+                "This chat is not linked to a project.",
+            )
+            await _emit(on_task, 0, "failed", role)
+            return TurnResult(text=text, call=None, task_status="failed")
 
     await _emit(
         on_plan,
@@ -361,7 +400,17 @@ async def handle(
         )
         last_call = call
         if call.status == "blocked":
-            if plan.chat:
+            # The pause kind decides the sentence: an ask_user question card
+            # awaits an answer; a review card awaits Generate. A non-chat call
+            # that asked a question used to be told to "press Generate" when
+            # no review card existed at all.
+            if call.blocked_kind == "review":
+                sentences.append(
+                    "Review the prompt and the reference media, then press Generate."
+                )
+            elif call.blocked_kind == "input":
+                sentences.append(call.summary.strip() or "Waiting for your answer.")
+            elif plan.chat:
                 sentences.append(call.summary.strip() or "Waiting for your answer.")
             else:
                 sentences.append(

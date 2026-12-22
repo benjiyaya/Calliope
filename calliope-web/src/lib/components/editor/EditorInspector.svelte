@@ -1040,6 +1040,19 @@
 			</details>
 		</div>
 
+		{#if isVideo}
+			<div class="otv-ve-upscale-cta" data-testid="inspector-upscale">
+				<Button
+					variant="secondary"
+					size="sm"
+					onclick={() => editor.openUpscale(clip.id)}
+				>
+					<Icon name="sparkle" size={13} />
+					{t('editor.upscale.button')}
+				</Button>
+			</div>
+		{/if}
+
 		<div class="otv-ve-inspector-footer">
 			<Button variant="secondary" size="sm" disabled={!canSplitHere} onclick={() => editor.splitAtPlayhead()}>
 				<Icon name="scissors" size={13} />
@@ -1285,5 +1298,10 @@
 
 	.subtitles-mode :global(.segmented .seg) {
 		flex: 1 1 0;
+	}
+
+	.otv-ve-upscale-cta {
+		display: flex;
+		padding: 0 14px 10px;
 	}
 </style>

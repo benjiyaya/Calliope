@@ -616,6 +616,12 @@ async def patch_node(canvas_id: int, node_id: int, payload: NodePatch) -> dict[s
     return out
 
 
+class RunCard(BaseModel):
+    """Optional body for POST /run: an edited prompt from the param dock."""
+
+    prompt: str | None = None
+
+
 class RegenerateCard(BaseModel):
     prompt: str
 
@@ -638,17 +644,12 @@ def _object_json(raw: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _prompt_node_id(workflow_json: str) -> str | None:
-    try:
-        nodes = json.loads(workflow_json)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(nodes, dict):
-        return None
-    for item in parse_dynamic_inputs(nodes):
-        if item.get("role") == "prompt":
-            return str(item["nodeId"])
-    return None
+def _prompt_node_id(workflow_json: str, input_schema: Any = None) -> str | None:
+    """Prompt slot of a workflow — canonical (Input:prompt) role first, then the
+    legacy/odd-tag fallbacks shared with the canvas agent tools."""
+    from calliope.comfyui.input_map import prompt_node_id, workflow_inputs
+
+    return prompt_node_id(workflow_inputs(workflow_json, input_schema))
 
 
 @router.post("/{canvas_id}/nodes/{node_id}/regenerate")
@@ -700,15 +701,22 @@ async def regenerate_node(
         if workflow_id is None:
             raise HTTPException(status_code=422, detail="This card has no workflow to run")
         workflow = conn.execute(
-            "SELECT id, kind, is_enabled, workflow_json FROM workflows WHERE id = ?",
+            "SELECT id, kind, is_enabled, workflow_json, input_schema FROM workflows "
+            "WHERE id = ?",
             (workflow_id,),
         ).fetchone()
         if not workflow or not workflow["is_enabled"]:
             raise HTTPException(status_code=422, detail="Workflow is missing or disabled")
-        prompt_node = _prompt_node_id(workflow["workflow_json"])
+        from calliope.comfyui.input_map import prompt_node_id, resolve_input_values
+        from calliope.comfyui.input_map import workflow_inputs, workflow_node_ids
+
+        inputs = workflow_inputs(workflow["workflow_json"], workflow["input_schema"])
+        prompt_node = prompt_node_id(inputs)
         if prompt_node is None:
             raise HTTPException(status_code=422, detail="Workflow has no prompt input")
-        values = dict(values)
+        values = resolve_input_values(
+            inputs, values, workflow_node_ids(workflow["workflow_json"])
+        )
         values[prompt_node] = payload.prompt
         project_id = canvas["project_id"]
         if project_id is None:
@@ -728,6 +736,21 @@ async def regenerate_node(
             "source": "canvas",
         },
     )
+    # Regenerating an artifact moves the producing workflow card's tracking to
+    # the new job, so the workflow → output wire follows the newer image.
+    old_job_id = node.get("job_id") if node.get("type") in ("image", "video") else None
+    if old_job_id is not None:
+        conn = get_db(settings.db_path)
+        try:
+            conn.execute(
+                "UPDATE canvas_node SET status = 'pending', job_id = ?, "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE canvas_id = ? AND type = 'workflow' AND job_id = ? AND deleted = 0",
+                (int(job_row["id"]), canvas_id, int(old_job_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     await event_bus.publish(
         "job.created",
         {
@@ -738,11 +761,16 @@ async def regenerate_node(
             "source": "canvas",
         },
     )
+    await event_bus.publish(
+        "canvas.updated", {"canvas_id": canvas_id, "reason": "node_running"}
+    )
     return {"ok": True, "job": {"id": job_row["id"]}}
 
 
 @router.post("/{canvas_id}/nodes/{node_id}/run")
-async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
+async def run_workflow_node(
+    canvas_id: int, node_id: int, payload: RunCard | None = None
+) -> dict[str, Any]:
     """Run a workflow node — the manual UI queue path.
 
     Data edges resolve their source's media onto the workflow's role slots
@@ -768,7 +796,8 @@ async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
         if node.get("type") != "workflow" or node.get("workflow_id") is None:
             raise HTTPException(status_code=422, detail="This node is not a workflow node")
         workflow = conn.execute(
-            "SELECT id, kind, is_enabled, workflow_json FROM workflows WHERE id = ?",
+            "SELECT id, kind, is_enabled, workflow_json, input_schema FROM workflows "
+            "WHERE id = ?",
             (node["workflow_id"],),
         ).fetchone()
         if not workflow or not workflow["is_enabled"]:
@@ -777,13 +806,29 @@ async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
         # Role slots: each incoming data edge feeds its role the source's
         # media. Explicit dst_comfy_node_id wins; otherwise resolve the role
         # from the workflow's (Input:role) title tags.
+        from calliope.comfyui.input_map import resolve_input_values, workflow_inputs
+        from calliope.comfyui.input_map import workflow_node_ids
+
+        schema_inputs = workflow_inputs(workflow["workflow_json"], workflow["input_schema"])
         inputs = parse_dynamic_inputs(json.loads(workflow["workflow_json"]))
         role_to_node = {
             str(item.get("role")): str(item["nodeId"])
             for item in inputs
             if item.get("role")
         }
-        values = dict(_object_json(node.get("input_values_json")))
+        values = resolve_input_values(
+            schema_inputs,
+            _object_json(node.get("input_values_json")),
+            workflow_node_ids(workflow["workflow_json"]),
+        )
+        # An edit from the param dock wins over the stored prompt, and is kept
+        # on the card so the dock shows it again next time.
+        prompt_node = _prompt_node_id(workflow["workflow_json"], workflow["input_schema"])
+        edited_prompt = (payload.prompt or "").strip() if payload is not None else ""
+        saved_values: str | None = None
+        if edited_prompt and prompt_node is not None:
+            values[prompt_node] = edited_prompt
+            saved_values = json.dumps(values)
         problems: list[str] = []
         edges = conn.execute(
             """
@@ -807,16 +852,22 @@ async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
         if problems:
             raise HTTPException(status_code=422, detail="; ".join(problems))
 
-        prompt_node = _prompt_node_id(workflow["workflow_json"])
         prompt = str(values.get(prompt_node) or "") if prompt_node is not None else ""
         project_id = canvas["project_id"]
         if project_id is None:
             project_id = ensure_playground_project(conn)
         kind = workflow["kind"]
-        conn.execute(
-            "UPDATE canvas_node SET status = 'pending', job_id = NULL WHERE id = ?",
-            (node_id,),
-        )
+        if saved_values is not None:
+            conn.execute(
+                "UPDATE canvas_node SET status = 'pending', job_id = NULL, "
+                "input_values_json = ? WHERE id = ?",
+                (saved_values, node_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE canvas_node SET status = 'pending', job_id = NULL WHERE id = ?",
+                (node_id,),
+            )
         conn.commit()
     finally:
         conn.close()

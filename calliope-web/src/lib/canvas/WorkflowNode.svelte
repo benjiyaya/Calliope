@@ -5,8 +5,10 @@
 
 	interface WorkflowNodeData extends Record<string, unknown> {
 		canvasNodeId: number;
-		/** Workflow name resolved from the workflows list. */
+		/** Card title (the node's own title, falling back to the workflow name). */
 		title: string;
+		/** Workflow name resolved from the workflows list (secondary line). */
+		workflowName?: string;
 		workflowId: number;
 		status: string;
 		/** Data-edge roles wired into this node, in edge order. */
@@ -31,6 +33,7 @@
 	status={data.status}
 	busy={data.busy}
 	{selected}
+	sourceHandleId="asset"
 	targetHandleId="in"
 	onRun={() => data.onRun?.()}
 	runDisabled={data.busy || data.status === 'running' || data.status === 'pending'}
@@ -48,7 +51,12 @@
 			<span class="empty">{t('canvas.noRefsWired')}</span>
 		{/if}
 	{/snippet}
-	<span class="workflow-body">{t('canvas.workflowHint')}</span>
+	<span class="workflow-body">
+		{#if data.workflowName && data.workflowName !== data.title}
+			<span class="workflow-name" title={data.workflowName}>{data.workflowName}</span>
+		{/if}
+		{t('canvas.workflowHint')}
+	</span>
 </NodeFrame>
 
 <style>
@@ -57,6 +65,15 @@
 		padding: 2px 10px 8px;
 		font-size: 10.5px;
 		color: var(--text-muted);
+	}
+	.workflow-name {
+		display: block;
+		margin-bottom: 2px;
+		font-size: 10px;
+		color: var(--text-secondary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.roles {
 		list-style: none;

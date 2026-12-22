@@ -323,3 +323,19 @@ class ExportFilmRequest(BaseModel):
     # stitch over clips in playback order. None = timeline when a saved cut
     # exists, auto otherwise.
     source: Literal["timeline", "auto"] | None = None
+
+
+class UpscaleRequest(BaseModel):
+    """Native RTX VSR upscale of one video file (a standalone asset job)."""
+
+    asset_path: str = Field(min_length=1, max_length=2000)
+    # Scale relative to the source (default 2x), or explicit target dimensions
+    # (one of them derives the other from the source aspect).
+    scale: float | None = Field(default=None, gt=1.0, le=8.0)
+    target_width: int | None = Field(default=None, ge=16, le=16384)
+    target_height: int | None = Field(default=None, ge=16, le=16384)
+    quality: Literal["low", "medium", "high", "ultra"] = "high"
+    # High-bitrate mode for clean/AI sources (skips artifact suppression).
+    clean_source: bool = False
+    strength: float = Field(default=1.0, ge=0.0, le=1.0)
+    clip_id: int | None = None

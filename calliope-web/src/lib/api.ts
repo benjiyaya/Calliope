@@ -549,7 +549,40 @@ export const jobsApi = {
 			method: 'POST',
 			body: JSON.stringify(payload),
 		}),
+	/** Native RTX VSR availability on this machine (nvidia-vfx + CuPy + GPU). */
+	upscaleCapabilities: (refresh = false) =>
+		api<UpscaleCapabilities>(
+			`/api/jobs/upscale/capabilities${refresh ? '?refresh=true' : ''}`,
+		),
+	get: (id: number) => api<Job>(`/api/jobs/${id}`),
+	/** Queue one video file for native RTX VSR upscaling (standalone asset job). */
+	upscale: (projectId: number, payload: UpscaleStartPayload) =>
+		api<{ ok: boolean; job: Job }>(`/api/jobs/projects/${projectId}/upscale`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+		}),
 };
+
+export interface UpscaleCapabilities {
+	ok?: boolean;
+	available: boolean;
+	reason?: string;
+	device?: string;
+	sdk?: string;
+	max_edge?: number;
+	quality?: string[];
+}
+
+export interface UpscaleStartPayload {
+	asset_path: string;
+	scale?: number;
+	target_width?: number;
+	target_height?: number;
+	quality?: 'low' | 'medium' | 'high' | 'ultra';
+	clean_source?: boolean;
+	strength?: number;
+	clip_id?: number;
+}
 
 // ── Project timeline (the video editor's cut) ────────────────────────────
 
@@ -921,10 +954,13 @@ export const canvasApi = {
 		),
 	tidy: (canvasId: number) =>
 		api<{ ok: boolean; moved: number }>(`/api/canvas/${canvasId}/tidy`, { method: 'POST' }),
-	runNode: (canvasId: number, nodeId: number) =>
+	runNode: (canvasId: number, nodeId: number, prompt?: string) =>
 		api<{ ok: boolean; job: { id: number } }>(
 			`/api/canvas/${canvasId}/nodes/${nodeId}/run`,
-			{ method: 'POST' },
+			{
+				method: 'POST',
+				...(prompt && prompt.trim() ? { body: JSON.stringify({ prompt }) } : {}),
+			},
 		),
 	regenerate: (canvasId: number, nodeId: number, prompt: string) =>
 		api<{ ok: boolean; job: { id: number } }>(

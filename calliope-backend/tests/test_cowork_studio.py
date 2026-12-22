@@ -1150,7 +1150,10 @@ def test_canvas_post_keeps_the_file_and_run_does_not_queue(board):
             board["session_id"],
         )
     )
-    assert reviewed["awaiting_review"] is True
+    # A posted still has no workflow card behind it: the old flow showed a
+    # review card whose Generate then failed with "Nothing to generate".
+    assert reviewed["ok"] is False
+    assert "not a workflow card" in reviewed["error"]
     assert int(jobs) == 0
 
 

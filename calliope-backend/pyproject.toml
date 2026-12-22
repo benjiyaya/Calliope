@@ -21,6 +21,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.3.0", "pytest-asyncio>=0.24.0", "ruff>=0.8.0"]
+# Native RTX VSR upscaler (NVIDIA VFX SDK bindings + CuPy DLPack CUDA arrays).
+# Proprietary, never vendored: pip install nvidia-vfx cupy-cuda13x.
+upscale = ["nvidia-vfx>=0.2", "cupy-cuda13x>=14"]
 
 [project.scripts]
 calliope = "calliope.main:main"

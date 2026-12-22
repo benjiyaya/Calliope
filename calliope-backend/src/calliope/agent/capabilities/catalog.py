@@ -161,7 +161,22 @@ _PROMPTS = {
     "canvas": (
         "You edit the canvas. create_canvas_node, update_canvas_node, delete_canvas_node, "
         "canvas_connect, canvas_link, post_artifact_to_canvas, and run_canvas_node write. "
-        "summarize_canvas first. A reply of Done does not."
+        "summarize_canvas first when touching existing cards. "
+        "When the user asks for images or videos \u2014 and names a workflow (a workflow_id=... "
+        "line in the context) or a workflow from list_workflows \u2014 create ONE workflow card "
+        "per requested output with create_canvas_node (type 'workflow', workflow_id, title, "
+        "prompt, input_values). input_values keys may be workflow roles (prompt, width, "
+        "height, \u2026); list_workflows shows each workflow's inputs. Then call "
+        "run_canvas_node ONCE with node_ids=[all the new card ids]: it returns a review "
+        "card and queues nothing \u2014 stop there; the user presses Generate. Every "
+        "card in a review batch MUST be a workflow card (type 'workflow' with its "
+        "workflow_id) \u2014 never a text card. input_values keys may be semantic names "
+        "(prompt, width, height, seed, duration, negative, image, video, audio) or node "
+        "ids; they resolve onto the workflow's slots even when its tags are unusual "
+        "(list_workflows shows each workflow's inputs and prompt_node_id) \u2014 do not "
+        "ask the user which field to use. Never ask which workflow when the mention gives "
+        "its id; never create a story, script, or project for an image or video ask. A "
+        "reply of Done does not."
     ),
     "shot": (
         "You direct the 3D Scene Mockup stage (a blockout for the film). get_stage first. "
@@ -496,23 +511,40 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
     "summarize_canvas": _schema("summarize_canvas", "Nodes and edges on this canvas.", {}),
     "create_canvas_node": _schema(
         "create_canvas_node",
-        "Add a canvas card.",
+        "Add a canvas card. For a workflow card pass workflow_id plus prompt and/or "
+        "input_values (keys may be workflow roles like prompt, width, height \u2014 "
+        "list_workflows shows them; they resolve onto the workflow's input nodes).",
         {
             "type": _str("text, workflow, image, video, or entity"),
             "title": _str("title"),
             "x": {"type": "number"},
             "y": {"type": "number"},
             "workflow_id": _int("workflow"),
+            "prompt": _str("prompt text for a workflow card"),
+            "input_values": {
+                "type": "object",
+                "description": (
+                    "workflow inputs keyed by role (prompt, width, height, …) or node id"
+                ),
+                "additionalProperties": True,
+            },
         },
     ),
     "update_canvas_node": _schema(
         "update_canvas_node",
-        "Move or retitle a node.",
+        "Move/retitle a node or edit its inputs (input_values merge; role keys "
+        "like prompt, width, height resolve onto the workflow's input nodes).",
         {
             "node_id": _int("id"),
             "title": _str("title"),
             "x": {"type": "number"},
             "y": {"type": "number"},
+            "prompt": _str("prompt text for a workflow card"),
+            "input_values": {
+                "type": "object",
+                "description": "workflow inputs keyed by role or node id (merged)",
+                "additionalProperties": True,
+            },
         },
     ),
     "delete_canvas_node": _schema(
@@ -549,8 +581,17 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "run_canvas_node": _schema(
         "run_canvas_node",
-        "Mark a workflow node running and queue its job when it has a workflow.",
-        {"node_id": _int("id")},
+        "Prepare the review card for one card (node_id) or a batch (node_ids). "
+        "Returns awaiting_review and queues nothing \u2014 stop there; the user "
+        "presses Generate.",
+        {
+            "node_id": _int("id"),
+            "node_ids": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "ids of every workflow card in the batch",
+            },
+        },
     ),
     "run_command": _schema(
         "run_command",
@@ -886,13 +927,45 @@ def _list_workflows() -> dict[str, Any]:
     try:
         rows = conn.execute(
             """
-            SELECT id, name, kind, is_enabled, prompt_profile, description
+            SELECT id, name, kind, is_enabled, prompt_profile, description,
+                   workflow_json, input_schema
             FROM workflows ORDER BY id
             """
         ).fetchall()
-        return {
-            "ok": True,
-            "workflows": [
+        workflows: list[dict[str, Any]] = []
+        for row in rows:
+            from calliope.comfyui.input_map import prompt_node_id, workflow_inputs
+
+            schema = workflow_inputs(row["workflow_json"], row["input_schema"])
+            prompt_id = prompt_node_id(schema)
+            inputs: list[dict[str, Any]] = []
+            for item in schema:
+                default = item.get("defaultValue")
+                if isinstance(default, str) and len(default) > 160:
+                    default = default[:160] + "…"
+                label = str(item.get("label") or "")
+                lower = label.lower()
+                role = str(item.get("role") or "")
+                if str(item.get("nodeId")) == prompt_id:
+                    semantic = "prompt"
+                elif "width" in lower:
+                    semantic = "width"
+                elif "height" in lower:
+                    semantic = "height"
+                elif "negative" in lower or role == "negative":
+                    semantic = "negative"
+                else:
+                    semantic = role
+                inputs.append(
+                    {
+                        "role": semantic,
+                        "node_id": str(item.get("nodeId")),
+                        "kind": item.get("kind"),
+                        "label": label,
+                        **({"default": default} if default is not None else {}),
+                    }
+                )
+            workflows.append(
                 {
                     "id": int(row["id"]),
                     "name": row["name"],
@@ -900,10 +973,11 @@ def _list_workflows() -> dict[str, Any]:
                     "enabled": bool(row["is_enabled"]),
                     "prompt_profile": row["prompt_profile"],
                     "description": row["description"],
+                    "prompt_node_id": prompt_id,
+                    "inputs": inputs,
                 }
-                for row in rows
-            ],
-        }
+            )
+        return {"ok": True, "workflows": workflows}
     finally:
         conn.close()
 

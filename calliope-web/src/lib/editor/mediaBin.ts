@@ -40,18 +40,33 @@ export function clipBinItems(scenes: Scene[], jobs: Job[]): MediaBinItem[] {
 		}
 	}
 	for (const job of jobs) {
-		if (job.kind !== 'video' || job.status !== 'done') continue;
-		for (const path of job.output_paths ?? []) {
-			if (!VIDEO_EXT.test(path) || live.has(path)) continue;
-			live.add(path);
-			items.push({
-				id: `take-${job.id}`,
-				label: `#${job.id} · take`,
-				kind: 'video',
-				path,
-				thumbnailUrl: `${assetUrl(path)}#t=0.1`,
-				clipId: job.clip_id ?? undefined,
-			});
+		if (job.status !== 'done') continue;
+		if (job.kind === 'video') {
+			for (const path of job.output_paths ?? []) {
+				if (!VIDEO_EXT.test(path) || live.has(path)) continue;
+				live.add(path);
+				items.push({
+					id: `take-${job.id}`,
+					label: `#${job.id} · take`,
+					kind: 'video',
+					path,
+					thumbnailUrl: `${assetUrl(path)}#t=0.1`,
+					clipId: job.clip_id ?? undefined,
+				});
+			}
+		} else if (job.kind === 'upscale') {
+			for (const path of job.output_paths ?? []) {
+				if (!VIDEO_EXT.test(path) || live.has(path)) continue;
+				live.add(path);
+				const size = /-(\d+)x(\d+)\.mp4$/i.exec(path);
+				items.push({
+					id: `upscale-${job.id}`,
+					label: `#${job.id} · RTX VSR${size ? ` ${size[2]}p` : ''}`,
+					kind: 'video',
+					path,
+					thumbnailUrl: `${assetUrl(path)}#t=0.1`,
+				});
+			}
 		}
 	}
 	return items;

@@ -851,3 +851,42 @@ def test_duplicate_publishes_canvas_updated(client, monkeypatch):
     r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
     assert r.status_code == 200
     assert ("canvas.updated", {"canvas_id": cid, "reason": "node_duplicated"}) in events
+
+
+def test_run_workflow_node_accepts_edited_prompt(client):
+    """A prompt edited in the param dock wins over the stored one and is saved."""
+    pid = client.post("/api/projects", json={"title": "RunPrompt", "idea": "x"}).json()["id"]
+    canvas_id = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        workflow_id = _ref_workflow(conn)
+    finally:
+        conn.close()
+    wf_node = client.post(
+        f"/api/canvas/{canvas_id}/nodes",
+        json={
+            "type": "workflow",
+            "workflow_id": workflow_id,
+            "x": 900,
+            "y": 80,
+            "input_values_json": json.dumps({"10": "old prompt"}),
+        },
+    ).json()
+    res = client.post(
+        f"/api/canvas/{canvas_id}/nodes/{wf_node['id']}/run",
+        json={"prompt": "edited prompt"},
+    )
+    assert res.status_code == 200, res.text
+    job_id = res.json()["job"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        node = conn.execute(
+            "SELECT input_values_json FROM canvas_node WHERE id = ?", (wf_node["id"],)
+        ).fetchone()
+    finally:
+        conn.close()
+    payload = json.loads(job["payload_json"])
+    assert payload["input_values"]["10"] == "edited prompt"
+    assert payload["prompt"] == "edited prompt"
+    assert json.loads(node["input_values_json"])["10"] == "edited prompt"
