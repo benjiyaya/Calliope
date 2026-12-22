@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, field_validator, model_validator
 
+from calliope.canvas_layout import compute_compact_auto_layout
 from calliope.comfyui.parser import parse_dynamic_inputs
 from calliope.config import settings
 from calliope.db import get_db, row_to_dict
@@ -197,6 +198,10 @@ class NodeCreate(BaseModel):
         except json.JSONDecodeError as exc:
             raise ValueError("input_values_json must be valid JSON") from exc
         return v
+
+
+class NodeDuplicate(BaseModel):
+    node_id: int
 
 
 class EdgeCreate(BaseModel):
@@ -906,66 +911,106 @@ def _edge_source_media(conn: sqlite3.Connection, canvas_id: int, src_node_id: in
 
 @router.post("/{canvas_id}/tidy")
 async def tidy_canvas(canvas_id: int) -> dict[str, Any]:
-    """Re-layout every node into clean columns/grids (repairs canvases whose
-    nodes drifted or stacked). Entity types get one column each, stacked
-    top-down; artifacts fill a 3-col grid to the right; workflow nodes sit
-    between scenes and the artifact grid. User-moved positions are reset —
-    that is the point of Tidy."""
+    """Re-layout every live node with opentv's compact auto-layout (layered
+    columns by dependency level, barycenter-ordered within each column).
+    User-moved positions are reset — that is the point of Tidy."""
     conn = get_db(settings.db_path)
     try:
         if not conn.execute("SELECT id FROM canvas WHERE id = ?", (canvas_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Canvas not found")
-        nodes = conn.execute(
-            "SELECT id, type, entity_type FROM canvas_node "
-            "WHERE canvas_id = ? AND deleted = 0 ORDER BY id",
-            (canvas_id,),
-        ).fetchall()
+        nodes = [
+            row_to_dict(r)
+            for r in conn.execute(
+                "SELECT * FROM canvas_node WHERE canvas_id = ? AND deleted = 0 ORDER BY id",
+                (canvas_id,),
+            ).fetchall()
+        ]
+        live_ids = {int(n["id"]) for n in nodes}
+        edges = [
+            {"source": int(r["src_node_id"]), "target": int(r["dst_node_id"])}
+            for r in conn.execute(
+                "SELECT src_node_id, dst_node_id FROM canvas_edge WHERE canvas_id = ? ORDER BY id",
+                (canvas_id,),
+            ).fetchall()
+            if int(r["src_node_id"]) in live_ids and int(r["dst_node_id"]) in live_ids
+        ]
+        layout = compute_compact_auto_layout(nodes, edges)
+        now = _now()
         moved = 0
-        # Entity columns: stack each type top-down in its own column.
-        col_y: dict[str, float] = {}
-        for n in nodes:
-            if n["type"] != "entity":
-                continue
-            et = n["entity_type"] or "character"
-            x = ENTITY_COLUMNS.get(et, 80)
-            y = col_y.get(et, 80.0)
-            conn.execute(
-                "UPDATE canvas_node SET x = ?, y = ?, updated_at = ? WHERE id = ?",
-                (x, y, _now(), n["id"]),
-            )
-            col_y[et] = y + ENTITY_ROW_HEIGHT
-            moved += 1
-        # Workflow nodes: a column between scenes and the artifact grid.
-        wf_y = 80.0
-        for n in nodes:
-            if n["type"] != "workflow":
+        for node in nodes:
+            pos = layout.get(int(node["id"]))
+            if pos is None:
                 continue
             conn.execute(
                 "UPDATE canvas_node SET x = ?, y = ?, updated_at = ? WHERE id = ?",
-                (1480, wf_y, _now(), n["id"]),
+                (pos[0], pos[1], now, int(node["id"])),
             )
-            wf_y += 200.0
-            moved += 1
-        # Artifacts: 3-col grid to the right.
-        idx = 0
-        for n in nodes:
-            if n["type"] not in ("image", "video"):
-                continue
-            col = idx % ARTIFACT_GRID_COLS
-            row = idx // ARTIFACT_GRID_COLS
-            x = ARTIFACT_GRID_X + col * ARTIFACT_COL_WIDTH
-            y = 80.0 + row * ARTIFACT_ROW_HEIGHT
-            conn.execute(
-                "UPDATE canvas_node SET x = ?, y = ?, updated_at = ? WHERE id = ?",
-                (x, y, _now(), n["id"]),
-            )
-            idx += 1
             moved += 1
         conn.commit()
     finally:
         conn.close()
     await event_bus.publish("canvas.updated", {"canvas_id": canvas_id, "reason": "tidied"})
     return {"ok": True, "moved": moved}
+
+
+@router.post("/{canvas_id}/nodes/duplicate")
+async def duplicate_node(canvas_id: int, payload: NodeDuplicate) -> dict[str, Any]:
+    """Copy an artifact or workflow node beside its source (offset +36,+36).
+
+    The copy never inherits job_id (the artifact-per-job unique index would
+    collide) or entity refs, and a duplicated workflow node starts idle.
+    """
+    conn = get_db(settings.db_path)
+    try:
+        if not conn.execute("SELECT id FROM canvas WHERE id = ?", (canvas_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Canvas not found")
+        source = conn.execute(
+            "SELECT * FROM canvas_node WHERE id = ? AND canvas_id = ? AND deleted = 0",
+            (payload.node_id, canvas_id),
+        ).fetchone()
+        if not source:
+            raise HTTPException(status_code=404, detail="Node not found in this canvas")
+        if source["type"] not in ("image", "video", "workflow"):
+            raise HTTPException(
+                status_code=422, detail="Only artifact or workflow nodes can be duplicated"
+            )
+        status = "idle" if source["type"] == "workflow" else source["status"]
+        now = _now()
+        cur = conn.execute(
+            """
+            INSERT INTO canvas_node
+                (canvas_id, type, title, x, y, width, height, workflow_id,
+                 artifact_path, job_id, status, input_values_json,
+                 entity_type, entity_id, deleted, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, 0, ?, ?)
+            """,
+            (
+                canvas_id,
+                source["type"],
+                source["title"],
+                float(source["x"] or 0) + 36,
+                float(source["y"] or 0) + 36,
+                source["width"],
+                source["height"],
+                source["workflow_id"],
+                source["artifact_path"],
+                status,
+                source["input_values_json"],
+                now,
+                now,
+            ),
+        )
+        node_id = int(cur.lastrowid)
+        conn.commit()
+        out = row_to_dict(
+            conn.execute("SELECT * FROM canvas_node WHERE id = ?", (node_id,)).fetchone()
+        )
+    finally:
+        conn.close()
+    await event_bus.publish(
+        "canvas.updated", {"canvas_id": canvas_id, "reason": "node_duplicated"}
+    )
+    return out
 
 
 @router.post("/{canvas_id}/nodes")

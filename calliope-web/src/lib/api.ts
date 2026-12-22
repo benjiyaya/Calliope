@@ -953,4 +953,9 @@ export const canvasApi = {
 		}),
 	deleteEdge: (canvasId: number, edgeId: number) =>
 		api<{ ok: boolean }>(`/api/canvas/${canvasId}/edges/${edgeId}`, { method: 'DELETE' }),
+	duplicateNode: (canvasId: number, nodeId: number) =>
+		api<CanvasNode>(`/api/canvas/${canvasId}/nodes/duplicate`, {
+			method: 'POST',
+			body: JSON.stringify({ node_id: nodeId }),
+		}),
 };

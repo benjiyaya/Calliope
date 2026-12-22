@@ -503,7 +503,11 @@ def test_clip_nodes_follow_playback_order_and_survive_edits(client):
     tidy = client.post(f"/api/canvas/{canvas_id}/tidy")
     assert tidy.status_code == 200
     tidied = client.get(f"/api/canvas/{canvas_id}").json()
-    assert all(c["x"] == ENTITY_COLUMNS["clip"] for c in _clip_nodes(tidied))
+    from calliope.canvas_layout import LAYOUT_START_X
+
+    tidied_clips = sorted(_clip_nodes(tidied), key=lambda c: c["y"])
+    assert all(c["x"] == LAYOUT_START_X for c in tidied_clips)
+    assert len({c["y"] for c in tidied_clips}) == len(tidied_clips), "tidied cards stack cleanly"
 
 
 def test_tombstoned_clip_card_is_not_reseeded(client):
@@ -693,3 +697,157 @@ def test_run_workflow_node_refuses_unknown_role(client):
     finally:
         conn.close()
     assert jobs["c"] == 0, "no job may queue when role resolution fails"
+
+
+# ---- duplicate node ---------------------------------------------------------
+
+
+def test_duplicate_image_node(client):
+    pid = client.post("/api/projects", json={"title": "DupImg", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={
+            "type": "image",
+            "title": "Hero shot",
+            "x": 120,
+            "y": 240,
+            "width": 512,
+            "height": 512,
+            "artifact_path": "C:/assets/hero.png",
+            "job_id": 77,
+            "status": "done",
+            "input_values_json": json.dumps({"10": "a hero"}),
+        },
+    ).json()
+
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 200, r.text
+    dup = r.json()
+    assert dup["id"] != source["id"]
+    assert dup["canvas_id"] == cid
+    assert dup["type"] == "image"
+    assert dup["title"] == source["title"]
+    assert dup["artifact_path"] == source["artifact_path"]
+    assert dup["width"] == 512
+    assert dup["height"] == 512
+    assert dup["status"] == "done"
+    assert dup["input_values_json"] == source["input_values_json"]
+    assert dup["job_id"] is None, "job_id must never be copied"
+    assert dup["entity_type"] is None and dup["entity_id"] is None
+    assert dup["deleted"] == 0
+    assert dup["x"] == source["x"] + 36
+    assert dup["y"] == source["y"] + 36
+    assert dup["created_at"] and dup["updated_at"]
+
+
+def test_duplicate_workflow_node_resets_status(client):
+    pid = client.post("/api/projects", json={"title": "DupWf", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        workflow_id = _ref_workflow(conn)
+    finally:
+        conn.close()
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={
+            "type": "workflow",
+            "title": "Ref render",
+            "workflow_id": workflow_id,
+            "x": 50,
+            "y": 60,
+            "status": "running",
+            "input_values_json": json.dumps({"10": "prompt"}),
+        },
+    ).json()
+
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 200, r.text
+    dup = r.json()
+    assert dup["id"] != source["id"]
+    assert dup["type"] == "workflow"
+    assert dup["title"] == source["title"]
+    assert dup["workflow_id"] == workflow_id
+    assert dup["status"] == "idle", "duplicated workflow nodes start idle"
+    assert dup["input_values_json"] == source["input_values_json"]
+    assert dup["job_id"] is None
+    assert dup["x"] == source["x"] + 36
+    assert dup["y"] == source["y"] + 36
+
+
+def test_duplicate_entity_node_rejected(client):
+    pid = client.post("/api/projects", json={"title": "DupEnt", "idea": "x"}).json()["id"]
+    _seed_story_entities(client, pid)
+    graph = client.post("/api/canvas", json={"project_id": pid}).json()
+    cid = graph["canvas"]["id"]
+    entity = next(n for n in graph["nodes"] if n["type"] == "entity")
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": entity["id"]})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "Only artifact or workflow nodes can be duplicated"
+
+
+def test_duplicate_unknown_node_404(client):
+    sid = client.post("/api/agent/sessions", json={}).json()["id"]
+    cid = client.post("/api/canvas", json={"agent_session_id": sid}).json()["canvas"]["id"]
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": 99999})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Node not found in this canvas"
+
+
+def test_duplicate_tombstoned_node_404(client):
+    pid = client.post("/api/projects", json={"title": "DupTomb", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={"type": "image", "title": "gone", "artifact_path": "gone.png", "x": 10, "y": 10},
+    ).json()
+    conn = get_db(config_module.settings.db_path)
+    try:
+        conn.execute("UPDATE canvas_node SET deleted = 1 WHERE id = ?", (source["id"],))
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Node not found in this canvas"
+
+
+def test_duplicate_node_from_other_canvas_404(client):
+    sid_a = client.post("/api/agent/sessions", json={}).json()["id"]
+    sid_b = client.post("/api/agent/sessions", json={}).json()["id"]
+    cid_a = client.post("/api/canvas", json={"agent_session_id": sid_a}).json()["canvas"]["id"]
+    cid_b = client.post("/api/canvas", json={"agent_session_id": sid_b}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid_a}/nodes",
+        json={"type": "image", "title": "a", "artifact_path": "a.png"},
+    ).json()
+    r = client.post(f"/api/canvas/{cid_b}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Node not found in this canvas"
+
+
+def test_duplicate_canvas_not_found_404(client):
+    r = client.post("/api/canvas/9999/nodes/duplicate", json={"node_id": 1})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Canvas not found"
+
+
+def test_duplicate_publishes_canvas_updated(client, monkeypatch):
+    events: list[tuple[str, dict]] = []
+
+    async def fake_publish(event_type: str, data: dict) -> None:
+        events.append((event_type, data))
+
+    import calliope.events.bus as bus_mod
+
+    monkeypatch.setattr(bus_mod.event_bus, "publish", fake_publish)
+    pid = client.post("/api/projects", json={"title": "DupEv", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={"type": "image", "title": "ev", "artifact_path": "ev.png"},
+    ).json()
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 200
+    assert ("canvas.updated", {"canvas_id": cid, "reason": "node_duplicated"}) in events
