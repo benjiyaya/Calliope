@@ -23,10 +23,11 @@ def subagent_recovery_summary(
     ]
     if not finished:
         lines.append("The attempt ended before a finished reply.")
+    object_word = "stage" if label == "stage items" else "row"
     if required_tool and required_tool not in tools_ran:
         lines.append(
             f"{required_tool} was not called. Call {required_tool}. "
-            "A prose reply does not write a row."
+            f"A prose reply does not change the {object_word}."
         )
     elif required_tool:
         lines.append(

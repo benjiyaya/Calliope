@@ -179,12 +179,50 @@ def _canvas_tool(text: str) -> str | None:
     return None
 
 
+# Scene Mockup chats are direction rooms: any non-question message is a
+# request to change the stage (questions stay reads). Motion words route to
+# the keyframe tool; build/place/clean-up words route to the deterministic
+# builder (which replaces the old actors, props and cameras).
+_SHOT_QUERY = re.compile(
+    r"^\s*(what(?:'s| is)?|how|which|who|where|is|are|does|do|can|could|would|"
+    r"list|show|describe|tell|explain|status)\b",
+    re.I,
+)
+_SHOT_SMALLTALK = re.compile(
+    r"^\s*(hi|hello|hey|thanks|thank you|ok|okay|great|nice|cool|yes|no|sure)\b[\s.,!?]*$",
+    re.I,
+)
+_SHOT_MOTION = re.compile(
+    r"\b(keyframes?|animat\w*|motion|step(?:s|ping)?|hit(?:s|ting)?|jump\w*|danc\w*|"
+    r"moves?|moving|turns?|turning|camera move)\b",
+    re.I,
+)
+_SHOT_PLACE = re.compile(
+    r"\b(street|room|building|buildings|city|crossroad|crosswalk|intersection|traffic light|"
+    r"cars?|vehicle|place|environment|park|beach|forest|mountain|house|interior|exterior|urban|"
+    r"sidewalk|coast|shore|desert|bar|cafe|office|studio)\b|"
+    r"街道|城市|房间|大楼|汽车|马路|场景|环境|室内|室外",
+    re.I,
+)
+_SHOT_BUILD = re.compile(
+    r"\b(prompt|rebuild|build|create|make|place|set up|clean(?: up)?|clear|reset|"
+    r"start over|new scene|generate|design)\b",
+    re.I,
+)
+
+
 def _shot_tool(text: str) -> str | None:
     if re.search(r"\bkeyframe\b", text, re.I):
         return "add_keyframe"
     if re.search(r"\b(clear|reset)\b.+\b(motion|keyframes?|tracks?)\b", text, re.I):
         return "clear_motion"
-    if re.search(r"\b(prompt|rebuild|build)\b", text, re.I):
+    if re.search(r"\banimat\w*|\bmotion\b", text, re.I):
+        return "add_keyframe"
+    if _SHOT_MOTION.search(text):
+        return "add_keyframe"
+    if _SHOT_BUILD.search(text):
+        return "build_stage_from_prompt"
+    if _SHOT_PLACE.search(text):
         return "build_stage_from_prompt"
     if _WRITE_VERB.search(text):
         return "add_actor"
@@ -205,7 +243,19 @@ def schedule(goal: str, origin: str = "chat") -> list[_CallPlan]:
     text = goal or ""
     if origin == "scene":
         tool = _shot_tool(text)
-        return [_CallPlan("shot", tool is not None, tool)]
+        stripped = text.strip()
+        # A question (or one-word small talk) is a read; every other message
+        # in a Scene Mockup chat is a direction and must change the stage. A
+        # bare description still defaults to the deterministic place builder.
+        asking = bool(
+            (_SHOT_QUERY.match(stripped) or _SHOT_SMALLTALK.match(stripped))
+            and not _WRITE_VERB.search(stripped)
+        )
+        if asking:
+            return [_CallPlan("shot", False, None)]
+        if tool is None:
+            tool = "build_stage_from_prompt"
+        return [_CallPlan("shot", True, tool)]
     plans: list[_CallPlan] = []
     project = _wants_project(text)
     # A negated project mention is not a story cue either ("I don't need
@@ -423,6 +473,10 @@ async def handle(
             status = "failed"
             if plan.chat:
                 sentences.append("The reply could not be generated.")
+            elif plan.grant == "shot":
+                # Never read the stage's item count back at the user: say
+                # plainly that the stage did not change.
+                sentences.append("The stage was not changed.")
             else:
                 missed_scene = (
                     plan.grant == "script"
@@ -437,6 +491,10 @@ async def handle(
             break
         if plan.chat:
             sentences.append(call.summary.strip() or "Done.")
+        elif plan.grant == "shot":
+            # The shot agent speaks for the stage: its own summary of what it
+            # built or changed (never a table-count sentence).
+            sentences.append(call.summary.strip() or "The stage was updated.")
         elif plan.grant == "script" and created and project_id is not None:
             sentences.append(_created_line(created))
         elif not plan.write_required and plan.grant == "script" and project_id is not None:

@@ -27,6 +27,9 @@
 	const ACTIVE_SESSION_KEY = 'calliope.shot.activeSession';
 	const RAIL_KEY = 'calliope.shot.railCollapsed';
 	const CHAT_KEY = 'calliope.shot.chatCollapsed';
+	const CHAT_W_KEY = 'calliope.shot.chatWidth';
+	const CHAT_MIN_PX = 420;
+	const CHAT_DEFAULT_PX = 480;
 
 	const queryCompositionId = (() => {
 		const raw = page.url.searchParams.get('composition');
@@ -57,6 +60,53 @@
 	function toggleChat() {
 		chatCollapsed = !chatCollapsed;
 		localStorage.setItem(CHAT_KEY, chatCollapsed ? '1' : '0');
+	}
+
+	// ---- resizable agent panel: min 420px, max 40% of the screen ----------
+	let chatWidth = $state(CHAT_DEFAULT_PX);
+	let chatDragging = $state(false);
+
+	function clampChatWidth(px: number): number {
+		const viewport = typeof window === 'undefined' ? 1440 : window.innerWidth;
+		const max = Math.max(200, Math.floor(viewport * 0.4));
+		const min = Math.min(CHAT_MIN_PX, max);
+		return Math.min(Math.max(Math.round(px), min), max);
+	}
+
+	$effect(() => {
+		const raw = Number(localStorage.getItem(CHAT_W_KEY));
+		if (Number.isFinite(raw) && raw > 0) chatWidth = clampChatWidth(raw);
+		const onResize = () => (chatWidth = clampChatWidth(chatWidth));
+		window.addEventListener('resize', onResize);
+		return () => window.removeEventListener('resize', onResize);
+	});
+
+	function startChatDrag(e: MouseEvent) {
+		if (e.button !== 0 || chatCollapsed) return;
+		e.preventDefault();
+		chatDragging = true;
+		document.body.style.userSelect = 'none';
+		document.body.style.cursor = 'col-resize';
+		const startX = e.clientX;
+		const startWidth = chatWidth;
+		const onMove = (ev: MouseEvent) => {
+			chatWidth = clampChatWidth(startWidth + (startX - ev.clientX));
+		};
+		const onUp = () => {
+			chatDragging = false;
+			document.body.style.userSelect = '';
+			document.body.style.cursor = '';
+			localStorage.setItem(CHAT_W_KEY, String(Math.round(chatWidth)));
+			document.removeEventListener('mousemove', onMove);
+			document.removeEventListener('mouseup', onUp);
+		};
+		document.addEventListener('mousemove', onMove);
+		document.addEventListener('mouseup', onUp);
+	}
+
+	function nudgeChatWidth(delta: number) {
+		chatWidth = clampChatWidth(chatWidth + delta);
+		localStorage.setItem(CHAT_W_KEY, String(Math.round(chatWidth)));
 	}
 
 	function isSceneSession(s: AgentSession): boolean {
@@ -326,17 +376,6 @@
 		}
 	}
 
-	/** Prompt bar "Ask agent": send the text to the chat (steering if a turn runs). */
-	function handleAskAgent(text: string) {
-		if (sessionId == null) {
-			toast.info(t('stage.askUnavailable'));
-			return;
-		}
-		chatCollapsed = false;
-		localStorage.setItem(CHAT_KEY, '0');
-		handleSend({ content: text, mentions: [], attachments: [] });
-	}
-
 	onMount(() => {
 		const stop = connectEvents((ev) => {
 			if (ev.type === 'events.resync') {
@@ -385,14 +424,37 @@
 
 		<main class="center-panel">
 			{#if compositionReady}
-				<DirectorDesk store={stageStore} onask={handleAskAgent} initialAction={pendingAction} backHref={canvasBackHref} />
+				<DirectorDesk store={stageStore} initialAction={pendingAction} backHref={canvasBackHref} />
 			{:else}
 				<div class="loading">{t('buildScene.preparing')}</div>
 			{/if}
 		</main>
 
 		{#if sessionId != null}
-			<aside class="chat-panel" class:collapsed={chatCollapsed}>
+			{#if !chatCollapsed}
+				<button
+					type="button"
+					class="chat-splitter"
+					class:dragging={chatDragging}
+					aria-label={t('buildScene.resizePanel', { width: Math.round(chatWidth) })}
+					data-testid="stage-chat-splitter"
+					onmousedown={startChatDrag}
+					onkeydown={(e) => {
+						if (e.key === 'ArrowLeft') {
+							e.preventDefault();
+							nudgeChatWidth(24);
+						} else if (e.key === 'ArrowRight') {
+							e.preventDefault();
+							nudgeChatWidth(-24);
+						}
+					}}
+				></button>
+			{/if}
+			<aside
+				class="chat-panel"
+				class:collapsed={chatCollapsed}
+				style:width={chatCollapsed ? '40px' : `${chatWidth}px`}
+			>
 				<header class="chat-head">
 					{#if chatCollapsed}
 						<span class="chat-title-vert">{t('buildScene.title')}</span>
@@ -469,13 +531,31 @@
 		font-size: 13px;
 	}
 	.chat-panel {
-		width: 360px;
+		width: 480px;
 		flex-shrink: 0;
 		border-left: 1px solid var(--border, #232733);
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
-		transition: width 0.18s ease;
+	}
+	.chat-splitter {
+		width: 7px;
+		flex-shrink: 0;
+		padding: 0;
+		border: none;
+		background: transparent;
+		cursor: col-resize;
+		margin-left: -3px;
+		margin-right: -3px;
+		z-index: 6;
+		position: relative;
+		transition: background 0.12s;
+	}
+	.chat-splitter:hover,
+	.chat-splitter.dragging,
+	.chat-splitter:focus-visible {
+		background: color-mix(in srgb, var(--accent) 45%, transparent);
+		outline: none;
 	}
 	.chat-panel.collapsed {
 		width: 40px;

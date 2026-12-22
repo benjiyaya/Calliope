@@ -539,14 +539,18 @@
 	}
 
 	const CHAT_W_KEY = 'calliope.canvas.chatWidth';
-	const CHAT_MIN_PX = 300;
+	const CHAT_MIN_PX = 420;
+	const CHAT_DEFAULT_PX = 480;
 
-	let chatWidth = $state(420);
+	let chatWidth = $state(CHAT_DEFAULT_PX);
 	let dragging = $state(false);
 
 	function clampChatWidth(px: number): number {
-		const max = Math.max(CHAT_MIN_PX, Math.round(window.innerWidth * 0.3));
-		return Math.min(Math.max(px, CHAT_MIN_PX), max);
+		const viewport = typeof window === 'undefined' ? 1440 : window.innerWidth;
+		// Max 40% of the total screen width (the same rule as the Scene Mockup panel).
+		const max = Math.max(200, Math.floor(viewport * 0.4));
+		const min = Math.min(CHAT_MIN_PX, max);
+		return Math.min(Math.max(Math.round(px), min), max);
 	}
 
 	$effect(() => {

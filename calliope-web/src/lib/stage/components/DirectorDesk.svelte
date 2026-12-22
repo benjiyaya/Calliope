@@ -1,6 +1,5 @@
 <script lang="ts">
 	import '$lib/stage/director-desk.css';
-	import { untrack } from 'svelte';
 	import { t } from '$lib/i18n.svelte';
 	import { toast } from '$lib/toast';
 	import ImageLightbox from '$lib/components/ImageLightbox.svelte';
@@ -15,15 +14,13 @@
 
 	interface Props {
 		store: StageStore;
-		/** Send the prompt bar text to the agent chat (the page owns the composer). */
-		onask?: (prompt: string) => void;
 		/** Run once after the stage loads (a canvas card's Sync / Record shortcut). */
 		initialAction?: 'sync' | 'record' | null;
 		/** When the stage was opened from a canvas card, a link back to that canvas. */
 		backHref?: string | null;
 	}
 
-	let { store, onask, initialAction = null, backHref = null }: Props = $props();
+	let { store, initialAction = null, backHref = null }: Props = $props();
 
 	let actionRun = false;
 
@@ -41,12 +38,10 @@
 	let viewport = $state<ReturnType<typeof StageViewport> | null>(null);
 	let leftOpen = $state(true);
 	let leftTab = $state<StageTab>('scene');
-	let promptText = $state('');
 	let fileModel: HTMLInputElement | undefined = $state();
 	let fileBackdrop: HTMLInputElement | undefined = $state();
 	let lightbox = $state<{ src: string; kind: 'image' | 'video'; caption: string } | null>(null);
 	let pollBusy = false;
-	let syncedComp = -1;
 
 	const busy = $derived(store.captureBusy || store.syncing || store.recording);
 
@@ -80,15 +75,7 @@
 		}
 	}
 
-	// ── prompt sync + capture-request polling ────────────────────
-
-	$effect(() => {
-		const id = store.compositionId;
-		if (id != null && id !== syncedComp) {
-			syncedComp = id;
-			promptText = untrack(() => store.doc.scenePrompt ?? '');
-		}
-	});
+	// ── capture-request polling ──────────────────────────────────
 
 	$effect(() => {
 		if (!store.loaded || store.compositionId == null) return;
@@ -302,21 +289,7 @@
 		await vp.setPose(cameraPose(end), true);
 	}
 
-	// ── prompt / uploads / gates ────────────────────────────────
-
-	function handleBuild() {
-		const text = promptText.trim();
-		if (!text) return;
-		store.buildFromPrompt(text);
-		toast.success(t('stage.builtFromPrompt'));
-	}
-
-	function handleAsk() {
-		const text = promptText.trim();
-		if (!text) return;
-		if (onask) onask(text);
-		else toast.info(t('stage.askUnavailable'));
-	}
+	// ── uploads / gates ─────────────────────────────────────────
 
 	async function onModelFile(e: Event) {
 		const input = e.currentTarget as HTMLInputElement;
@@ -602,27 +575,6 @@
 						onclick={() => store.setShowThirds(store.doc.showThirds === false)}>{t('stage.thirds')}</button
 					>
 				</div>
-				<form
-					class="otv-d3d-prompt-bar"
-					onsubmit={(e) => {
-						e.preventDefault();
-						handleBuild();
-					}}
-				>
-					<span class="otv-d3d-prompt-icon" aria-hidden="true">✦</span>
-					<input
-						class="otv-d3d-prompt-input"
-						data-testid="d3d-prompt-input"
-						placeholder={t('stage.promptPlaceholder')}
-						bind:value={promptText}
-					/>
-					<button type="submit" class="otv-d3d-btn primary xs" data-testid="d3d-build-btn">
-						{t('stage.build')}
-					</button>
-					<button type="button" class="otv-d3d-btn xs" data-testid="d3d-ask-btn" onclick={handleAsk}>
-						{t('stage.askAgent')}
-					</button>
-				</form>
 			</div>
 		</main>
 

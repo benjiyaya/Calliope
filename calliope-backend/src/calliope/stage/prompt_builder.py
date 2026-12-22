@@ -23,6 +23,14 @@ from typing import Any
 from calliope.stage.defaults import ACTOR_SWATCH_COLORS, SHOT_PRESETS, focal_length_to_fov
 from calliope.stage.formations import apply_formation
 
+# Explicit urban/street-world cues win over the generic cyber street set
+# ("cyber street" still maps to cyber: it carries none of these words).
+_URBAN = re.compile(
+    r"urban|downtown|crosswalk|cross\s*road|crossroad|intersection|traffic\s*light|"
+    r"sidewalk|city\s*(?:street|road|buildings?)|skyscraper|pedestrian|\bcars?\b|vehicle|"
+    r"斑马线|红绿灯|十字路口|城市|大楼|汽车|行人|人行道|马路",
+    re.IGNORECASE,
+)
 _CYBER = re.compile(r"cyber|赛博|neon|霓虹|street|街|雨夜|alley|巷|rain", re.IGNORECASE)
 _PAVILION = re.compile(r"pavilion|ancient|古风|亭|武侠|仙侠|palace|宫|temple|寺|江湖", re.IGNORECASE)
 _SCIFI = re.compile(r"sci-?fi|科幻|airlock|舱门|spaceship|飞船|lab|实验|机舱|corridor", re.IGNORECASE)
@@ -62,6 +70,17 @@ def _prop(
         "scale": list(scale),
         "color": color,
     }
+
+
+def _urban_props(t: str, zh: bool) -> list[dict[str, Any]]:
+    return [
+        _prop(t, 1, "Street Floor", "街面", zh, "floor", [0, 0, 0], [0, 0, 0], [1.8, 1, 1.8], "#1f2937"),
+        _prop(t, 2, "Crosswalk", "斑马线", zh, "box", [0, 0.02, 1.05], [0, 0, 0], [1.5, 0.02, 0.55], "#e2e8f0"),
+        _prop(t, 3, "City Building Left", "左侧城市大楼", zh, "wall", [-3.2, 0, -2.8], [0, 0.25, 0], [1.1, 1.6, 1], "#475569"),
+        _prop(t, 4, "City Building Right", "右侧城市大楼", zh, "wall", [3.2, 0, -2.8], [0, -0.25, 0], [1.1, 1.6, 1], "#334155"),
+        _prop(t, 5, "Traffic Light", "红绿灯", zh, "pillar", [2.5, 0, 1.3], [0, 0, 0], [0.18, 1.1, 0.18], "#f59e0b"),
+        _prop(t, 6, "Car", "汽车", zh, "box", [-2.7, 0, 1.6], [0, 0.35, 0], [1.15, 0.65, 0.55], "#ef4444"),
+    ]
 
 
 def _cyber_props(t: str, zh: bool) -> list[dict[str, Any]]:
@@ -126,8 +145,10 @@ def build_stage_from_prompt(prompt: str) -> dict[str, Any]:
     is_zh = bool(_CJK.search(prompt))
     token = _token()
 
-    # 1. Environment (explicit precedence: cyber → pavilion → scifi → interior)
-    if _CYBER.search(lower):
+    # 1. Environment (explicit precedence: urban → cyber → pavilion → scifi → interior)
+    if _URBAN.search(lower):
+        lighting, props, env_name = "studio", _urban_props(token, is_zh), "urban street"
+    elif _CYBER.search(lower):
         lighting, props, env_name = "cyber", _cyber_props(token, is_zh), "cyber street"
     elif _PAVILION.search(lower):
         lighting, props, env_name = "golden", _pavilion_props(token, is_zh), "pavilion"
@@ -151,10 +172,13 @@ def build_stage_from_prompt(prompt: str) -> dict[str, Any]:
     is_standoff = bool(_STANDOFF.search(lower))
     is_crouch = bool(_CROUCH.search(lower))
     is_point = bool(_POINT.search(lower))
+    is_walk = bool(_WALK.search(lower))
     if is_sit:
         pose = "sit"
     elif is_chase:
         pose = "run"
+    elif is_walk:
+        pose = "walk"
     elif is_standoff:
         pose = "action"
     elif is_crouch:
@@ -188,6 +212,8 @@ def build_stage_from_prompt(prompt: str) -> dict[str, Any]:
             actor["posePreset"] = "sit"
         elif is_crouch:
             actor["posePreset"] = "crouch"
+        elif is_walk:
+            actor["posePreset"] = "walk"
 
     # 3. Camera pins + framing
     cameras: list[dict[str, Any]] = [
@@ -233,4 +259,5 @@ def build_stage_from_prompt(prompt: str) -> dict[str, Any]:
     }
 
 
+_WALK = re.compile(r"\bwalk(?:ing|s)?\b|行走|步行|走路", re.IGNORECASE)
 _WIDE = re.compile(r"wide|全景|广角", re.IGNORECASE)

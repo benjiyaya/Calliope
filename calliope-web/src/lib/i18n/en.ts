@@ -1545,11 +1545,6 @@ export const en = {
 	'stage.abRecorded': 'Camera move recorded',
 	'stage.motionRecordingLabel': 'Motion · {n}s',
 	'stage.cameraOverwritten': 'Camera updated from the current view',
-	'stage.builtFromPrompt': 'Stage built from prompt',
-	'stage.promptPlaceholder': 'Describe the scene… e.g. rainy cyber street, two actors arguing, low angle',
-	'stage.build': 'Build',
-	'stage.askAgent': 'Ask agent',
-	'stage.askUnavailable': 'Open the agent chat to refine with AI',
 	'stage.tool.move': 'Move',
 	'stage.tool.rotate': 'Rotate',
 	'stage.tool.scale': 'Scale',
@@ -1696,6 +1691,7 @@ export const en = {
 	'editor.upscale.tooLarge': 'Target exceeds the 16384px SDK limit.',
 	'editor.upscale.failed': 'Upscale failed',
 	'editor.upscale.cancelled': 'Upscale cancelled',
+	'buildScene.resizePanel': 'Resize agent panel (drag or arrow keys), currently {width} pixels',
 };
 
 export type Dict = typeof en;

@@ -169,7 +169,16 @@ async def dispatch(
             has_final_answer=result.finished, pending_jobs=pending_jobs
         )
         changed = before != after
-        if (write_required and changed) or (gate.ready and not write_required):
+        # Shot calls: the scheduled tool hint names the asked-for operation
+        # (add_keyframe for an animation, build_stage_from_prompt for a new
+        # place). A write through another tool (rebuilding the set instead of
+        # animating) is not a completed direction — retry with the note.
+        tool_ok = (
+            grant != "shot" or required_tool is None or required_tool in accumulated
+        )
+        if (write_required and changed and tool_ok) or (
+            gate.ready and not write_required
+        ):
             call.status = "succeeded"
             return call, created
         if attempt == MAX_ATTEMPTS:

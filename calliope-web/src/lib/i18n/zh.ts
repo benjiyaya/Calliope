@@ -1540,11 +1540,6 @@ export const zh: Dict = {
 	'stage.abRecorded': '运镜已录制',
 	'stage.motionRecordingLabel': '运动白模 · {n} 秒',
 	'stage.cameraOverwritten': '已用当前视角更新机位',
-	'stage.builtFromPrompt': '已根据提示词生成舞台',
-	'stage.promptPlaceholder': '描述场景……例如：雨夜赛博街道，两人对峙，低角度',
-	'stage.build': '生成',
-	'stage.askAgent': '问智能体',
-	'stage.askUnavailable': '请打开右侧智能体对话以用 AI 细化',
 	'stage.tool.move': '移动',
 	'stage.tool.rotate': '旋转',
 	'stage.tool.scale': '缩放',
@@ -1691,4 +1686,5 @@ export const zh: Dict = {
 	'editor.upscale.tooLarge': '目标尺寸超过 16384px 的 SDK 限制。',
 	'editor.upscale.failed': '超分失败',
 	'editor.upscale.cancelled': '已取消超分',
+	'buildScene.resizePanel': '调整 Agent 面板宽度（拖拽或方向键），当前 {width} 像素',
 };
