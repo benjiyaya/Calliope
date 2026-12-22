@@ -2,6 +2,7 @@
 
 Dated notes for GitHub releases. Newest first.
 
+- [2026-12-23 video editor + Scene Mockup + canvas refresh + RTX VSR upscale](./2026-12-23-video-editor-scene-mockup-upscale.md) — video editor timeline cut ported from opentv; native RTX VSR upscaler in the editor (standalone job, O(1) memory); Scene Mockup 3D stage; canvas chrome refresh + live HITL cards + workflow input resolver; Russian locale (1.8.0)
 - [2026-11-14 agent engine rewrite + gap fixes](./2026-11-14-agent-engine-rewrite.md) — grant-scoped studio runtime replaces the plugin harness; streaming, multimodal attachments, mentions, shell/file tools restored; plain chat converses and status questions read instead of queueing; workflow run-path back on AI Canvas; session rename / link picker / project entry (1.7.0)
 - [2026-10-28 Comfy SDK, Router, and clip cards](./2026-10-28-sdk-router-canvas-clips.md) — workflow jobs submit through the Comfy SDK and a local API proxy; optional Router for MiniMax H3 and FLUX 3; each clip is a canvas card wired to its cast (1.6.2)
 - [2026-10-16 H3 latent continuation](./2026-10-16-h3-latent-continuation.md) — a clip can continue the previous clip's motion and sound when the workflow has H3 motion-context Load/Save latent nodes; hard cut on those joins; other workflows unchanged; PR #97 (1.6.0)
