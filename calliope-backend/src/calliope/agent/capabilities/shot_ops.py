@@ -771,7 +771,7 @@ def _dispatch_mutation(
 
 def execute(session_id: int | None, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if session_id is None:
-        return _err("stage tools need a Director Desk (Build Scene) session")
+        return _err("stage tools need a Scene Mockup (Build Scene) session")
     data = load(session_id)
     if name == "get_stage":
         return {"ok": True, "stage": data}

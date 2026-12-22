@@ -164,7 +164,7 @@ _PROMPTS = {
         "summarize_canvas first. A reply of Done does not."
     ),
     "shot": (
-        "You direct the 3D Director Desk stage (a blockout for the film). get_stage first. "
+        "You direct the 3D Scene Mockup stage (a blockout for the film). get_stage first. "
         "build_stage_from_prompt is the instant deterministic path — a plain-language scene "
         "description becomes environment props, actors, lighting and four camera pins. Then "
         "refine: add_actor/update_actor/apply_formation (poses: idle, walk, run, sit, dialogue, "
@@ -627,7 +627,7 @@ _SCHEMAS.update(
     {
         "get_stage": _schema(
             "get_stage",
-            "Read the Director Desk stage: actors, camera pins, props, lighting, "
+            "Read the Scene Mockup stage: actors, camera pins, props, lighting, "
             "motion tracks, snapshots, gates. Call first — ids come from here.",
             {},
         ),
@@ -851,7 +851,7 @@ _SCHEMAS.update(
         ),
         "request_capture": _schema(
             "request_capture",
-            "Ask the Director Desk viewport for a capture (image PNG or video). The "
+            "Ask the Scene Mockup viewport for a capture (image PNG or video). The "
             "viewport fulfils it on its next poll; no GPU, no review gate.",
             {
                 "kind": _str("image (default) | video"),

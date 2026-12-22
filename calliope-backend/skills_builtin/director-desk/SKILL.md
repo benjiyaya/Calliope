@@ -1,6 +1,6 @@
 ---
 name: director-desk
-description: "Use when the user asks to build, block, frame, light, or ANIMATE a 3D scene in the Director Desk (formerly Build Scene) — actors, props, camera pins and lenses, lighting mood, keyframe motion, or a capture for a generation reference."
+description: "Use when the user asks to build, block, frame, light, or ANIMATE a 3D scene in the Scene Mockup (formerly Build Scene) — actors, props, camera pins and lenses, lighting mood, keyframe motion, or a capture for a generation reference."
 version: 1.0.0
 license: MIT
 metadata:
@@ -8,11 +8,11 @@ metadata:
   tags: [director-desk, build-scene, 3d, blockout, cameras, lighting, keyframes]
 ---
 
-# Director Desk
+# Scene Mockup
 
 ## Overview
 
-Judgment layer for driving the Director Desk 3D stage through the stage tools.
+Judgment layer for driving the Scene Mockup 3D stage through the stage tools.
 The tool schemas are the contract; this skill is the workflow. The stage is a
 previsualization — mannequin actors, procedural props, camera pins with focal
 lengths, a lighting mood, an A→B camera move, and (Calliope) keyframe motion.
