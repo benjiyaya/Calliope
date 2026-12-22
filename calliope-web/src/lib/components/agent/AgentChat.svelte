@@ -166,7 +166,7 @@
 
 	interface ReviewMedia {
 		id: number;
-		entity: 'character' | 'location' | 'item' | 'clip';
+		entity: 'character' | 'location' | 'item' | 'clip' | 'canvas_node';
 		name: string;
 		prompt: string;
 		images?: string[];
@@ -176,7 +176,7 @@
 
 	interface OpenReview {
 		messageId: number;
-		kind: 'image' | 'video';
+		kind: 'image' | 'video' | 'canvas';
 		items: ReviewMedia[];
 	}
 
@@ -191,9 +191,12 @@
 			};
 			const items = result.review?.items;
 			if (result.awaiting_review && Array.isArray(items) && items.length > 0) {
+				const kind = result.review?.kind;
 				return {
 					messageId: m.id,
-					kind: result.review?.kind === 'video' ? 'video' : 'image',
+					// 'canvas' must survive: a sandbox review confirmed as 'image' is
+					// rejected by the server ("This chat is not linked to a project").
+					kind: kind === 'video' ? 'video' : kind === 'canvas' ? 'canvas' : 'image',
 					items,
 				};
 			}
@@ -204,7 +207,27 @@
 	let reviewDrafts = $state<Record<string, string>>({});
 	let reviewBusy = $state(false);
 	let reviewError = $state('');
-	let reviewSentFor = $state<number | null>(null);
+	let reviewSentKey = $state<string | null>(null);
+
+	// Stable across the live→persisted id renumbering (appended rows carry DB
+	// ids, a refetched transcript carries negative derived ids), yet distinct
+	// for a LATER review of the same card(s): the occurrence index counts
+	// awaiting-review rows, so re-reviewing node N after an earlier N review
+	// gets a new key and its card still renders.
+	function reviewIdentity(review: OpenReview): string {
+		const items = review.items.map((item) => `${item.entity}:${item.id}`).join('|');
+		let occurrence = 0;
+		for (const m of messages) {
+			if (m.role !== 'tool' || !m.tool_result) continue;
+			const result = m.tool_result as { awaiting_review?: boolean; confirmed?: boolean };
+			// Count every review row, confirmed or still open, so the index
+			// does not shift when a transcript refetch flips a row to confirmed.
+			if (!result.awaiting_review && !result.confirmed) continue;
+			occurrence += 1;
+			if (m.id === review.messageId) break;
+		}
+		return `${occurrence}:${items}`;
+	}
 
 	function reviewKey(item: ReviewMedia): string {
 		return `${item.entity}:${item.id}`;
@@ -231,7 +254,7 @@
 					prompt: reviewPrompt(item).trim(),
 				})),
 			});
-			reviewSentFor = openReview.messageId;
+			reviewSentKey = reviewIdentity(openReview);
 			onReviewed?.(`Queued ${result.jobs?.length ?? 0} jobs.`);
 		} catch (err) {
 			reviewError = err instanceof Error ? err.message : t('canvas.regenFailed');
@@ -330,7 +353,7 @@
 					result={m.tool_result}
 					phase={toolPhase(m)}
 				/>
-				{#if openReview && reviewSentFor !== openReview.messageId && m.id === openReview.messageId}
+				{#if openReview && reviewSentKey !== reviewIdentity(openReview) && m.id === openReview.messageId}
 					<div class="review-card">
 						<p class="question-text">{t('agentChat.reviewHint')}</p>
 						{#each openReview.items as item, reviewIdx (reviewKey(item))}

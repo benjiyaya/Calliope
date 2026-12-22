@@ -368,6 +368,16 @@ async def confirm_review(session_id: int, payload: ReviewConfirm) -> dict[str, A
     )
     if not result.get("ok"):
         raise HTTPException(status_code=422, detail=result.get("error") or "Nothing to generate")
+    # Persist that this review was consumed so a page reload does not show the
+    # same card again (pressing Generate twice would queue duplicate jobs).
+    session_log.append_event(
+        session_id,
+        session_log.REVIEW_CONFIRMED,
+        {
+            "kind": payload.kind,
+            "keys": [f"{item.entity}:{item.id}" for item in payload.items],
+        },
+    )
     return result
 
 

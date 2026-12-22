@@ -92,7 +92,16 @@ export class AgentSessionRuntime {
 		switch (ev.type) {
 			case 'agent.session.updated': {
 				const s = ev.data?.session as AgentSession | undefined;
-				if (s) this.upsertSession(s);
+				if (s) {
+					this.upsertSession(s);
+					if (s.id === activeId && !s.running && s.status !== 'running') {
+						// The turn settled: refetch the transcript so the final rows
+						// (tool results, question/review cards) match the event log.
+						void this.#client.invalidateQueries({
+							queryKey: ['agent-session', s.id],
+						});
+					}
+				}
 				return true;
 			}
 			case 'agent.message': {

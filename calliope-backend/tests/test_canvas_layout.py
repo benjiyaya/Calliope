@@ -10,12 +10,16 @@ import asyncio
 
 import pytest
 
+from calliope.canvas_layout import (
+    LAYOUT_ROW_GAP,
+    LAYOUT_START_X,
+    LAYOUT_START_Y,
+    get_node_dimensions,
+)
 from calliope.routers.canvas import (
     ARTIFACT_COL_WIDTH,
-    ARTIFACT_GRID_COLS,
     ARTIFACT_GRID_X,
     ARTIFACT_ROW_HEIGHT,
-    ENTITY_COLUMNS,
     ENTITY_ROW_HEIGHT,
     next_artifact_slot,
     seed_entities,
@@ -128,17 +132,19 @@ def test_tidy_rearranges_stacked_nodes(client):
 
     conn = _conn()
     try:
-        ents = conn.execute(
-            "SELECT x, y FROM canvas_node WHERE canvas_id = 1 AND type = 'entity' ORDER BY y"
+        rows = conn.execute(
+            "SELECT id, type, x, y FROM canvas_node WHERE canvas_id = 1 ORDER BY id"
         ).fetchall()
-        ys = [r["y"] for r in ents]
-        assert all(b - a == ENTITY_ROW_HEIGHT for a, b in zip(ys, ys[1:]))
-        assert all(r["x"] == ENTITY_COLUMNS["character"] for r in ents)
-        arts = conn.execute(
-            "SELECT x, y FROM canvas_node WHERE canvas_id = 1 AND type = 'image' ORDER BY id"
-        ).fetchall()
-        # Grid: 3 in row 0, 1 in row 1
-        assert arts[3]["y"] == 80.0 + ARTIFACT_ROW_HEIGHT
-        assert arts[0]["x"] == float(ARTIFACT_GRID_X)
+        assert [r["id"] for r in rows] == list(range(1, 11))
+        # No edges -> one level-0 column ordered by the old y/x/id tie-break:
+        # entities (x=5) stack above images (x=7). Each row clears the
+        # previous card's default height + row gap.
+        assert [r["type"] for r in rows] == ["entity"] * 6 + ["image"] * 4
+        assert all(r["x"] == LAYOUT_START_X for r in rows)
+        cursor = float(LAYOUT_START_Y)
+        for r in rows:
+            _, height = get_node_dimensions({"id": r["id"], "type": r["type"]})
+            assert r["y"] == cursor
+            cursor += height + LAYOUT_ROW_GAP
     finally:
         conn.close()

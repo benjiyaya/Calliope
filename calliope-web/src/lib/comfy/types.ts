@@ -63,6 +63,8 @@ export interface Job {
 	started_at: string | null;
 	completed_at: string | null;
 	retry_count: number;
+	/** Live snapshot while an upscale job runs (percent 0-100 + message). */
+	progress?: { percent?: number; message?: string; frames?: number; total_frames?: number } | null;
 }
 
 export interface SceneVideoSettings {

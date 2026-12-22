@@ -31,6 +31,44 @@ export function clipPresentation(
 	return null;
 }
 
+/** Workflow card → the artifact card its job produced.
+ *
+ * Derived from the shared job_id (the workflow card stamps it when queued,
+ * the artifact card is created with it on job.completed), so it stays a
+ * read-only wire: never stored, never deletable, and it also links outputs
+ * that were created before this edge existed. */
+export function outputEdges(nodes: CanvasNode[]): Edge[] {
+	const workflowByJob = new Map<number, number>();
+	for (const node of nodes) {
+		if (node.type === 'workflow' && node.job_id != null) workflowByJob.set(node.job_id, node.id);
+	}
+	const edges: Edge[] = [];
+	const seen = new Set<string>();
+	for (const node of nodes) {
+		if (node.type !== 'image' && node.type !== 'video') continue;
+		if (node.job_id == null) continue;
+		const source = workflowByJob.get(node.job_id);
+		if (source == null) continue;
+		const id = `out-wf${source}-job${node.job_id}`;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		edges.push({
+			id,
+			source: `cn-${source}`,
+			target: `cn-${node.id}`,
+			sourceHandle: 'asset',
+			targetHandle: 'in',
+			type: 'smoothstep',
+			deletable: false,
+			selectable: false,
+			focusable: false,
+			interactionWidth: 0,
+			style: 'stroke: #7dd3fc; stroke-width: 1.5px',
+		});
+	}
+	return edges;
+}
+
 /** Cast lines from the scene's characters and location to each of its clips.
  * Derived from the project, not stored as canvas_edge rows. Items, scenes,
  * artifacts, and tombstoned cards are skipped. */

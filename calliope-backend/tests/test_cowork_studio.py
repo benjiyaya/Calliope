@@ -310,21 +310,22 @@ def test_schedule_picks_one_grant():
     ]
 
 
-def test_empty_joint_values_are_refused(board):
+def test_out_of_range_joint_values_are_refused(board):
     from calliope.agent.capabilities import shot_ops
 
     added = shot_ops.execute(
         board["shot_session_id"],
-        "add_object",
-        {"id": "fig", "kind": "figure"},
+        "add_actor",
+        {"actor_id": "fig"},
     )
     assert added["ok"] is True
     refused = shot_ops.execute(
         board["shot_session_id"],
-        "set_joint",
-        {"object_id": "fig", "joint": "hip", "values": []},
+        "update_actor",
+        {"actor_id": "fig", "pose_joints": {"headYaw": 99}},
     )
     assert refused["ok"] is False
+    assert "headYaw" in refused["error"]
 
 
 def test_script_grant_excludes_shot_tools():
@@ -332,7 +333,7 @@ def test_script_grant_excludes_shot_tools():
     shot = {tool["function"]["name"] for tool in catalog.tools_for("shot")}
     assert "add_scene" in script
     assert "add_beat" not in script
-    assert "add_object" not in script
+    assert "add_actor" not in script
     assert "add_scene" not in shot
     assert "enqueue_video_jobs" not in script
 
@@ -430,8 +431,8 @@ async def test_shot_session_writes_the_composition(board, monkeypatch):
                 tool_calls=[
                     ToolCall(
                         id="call_obj",
-                        name="add_object",
-                        arguments={"id": "crate", "name": "Crate", "kind": "block"},
+                        name="add_actor",
+                        arguments={"actor_id": "crate", "label": "Crate"},
                     )
                 ],
             ),
@@ -448,7 +449,7 @@ async def test_shot_session_writes_the_composition(board, monkeypatch):
     assert result.call is not None
     assert result.call.status == "succeeded"
     assert "add_scene" not in scripted.tools[0]
-    assert "add_object" in scripted.tools[0]
+    assert "add_actor" in scripted.tools[0]
     conn = get_db(settings.db_path)
     try:
         row = conn.execute(
@@ -458,7 +459,9 @@ async def test_shot_session_writes_the_composition(board, monkeypatch):
     finally:
         conn.close()
     data = json.loads(row["scene_json"])
-    assert data["objects"][0]["id"] == "crate"
+    assert data["version"] == 2
+    assert data["actors"][-1]["id"] == "crate"
+    assert data["actors"][-1]["label"] == "Crate"
 
 
 @pytest.mark.asyncio
@@ -1147,7 +1150,10 @@ def test_canvas_post_keeps_the_file_and_run_does_not_queue(board):
             board["session_id"],
         )
     )
-    assert reviewed["awaiting_review"] is True
+    # A posted still has no workflow card behind it: the old flow showed a
+    # review card whose Generate then failed with "Nothing to generate".
+    assert reviewed["ok"] is False
+    assert "not a workflow card" in reviewed["error"]
     assert int(jobs) == 0
 
 

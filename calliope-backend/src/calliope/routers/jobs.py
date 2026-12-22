@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -17,11 +18,14 @@ from calliope.events.bus import event_bus
 from calliope.export.runner import kill_running
 from calliope.models.schemas import (
     BatchPromptRequest,
+    ExportFilmRequest,
     GenerateVideosRequest,
     JobCreate,
     PreviewPromptRequest,
+    UpscaleRequest,
 )
 from calliope.queue.manager import queue_manager
+from calliope.timeline import store as timeline_store
 
 router = APIRouter()
 
@@ -32,6 +36,12 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
     out["output_paths"] = json.loads(job.get("output_paths_json") or "[]")
     out.pop("payload_json", None)
     out.pop("output_paths_json", None)
+    if job.get("kind") == "upscale" and job.get("status") == "running":
+        from calliope.upscale.runner import progress_for
+
+        live = progress_for(int(job["id"]))
+        if live:
+            out["progress"] = live
     return out
 
 
@@ -47,6 +57,14 @@ async def list_jobs(
 @router.get("/queue-status")
 async def queue_status() -> dict[str, Any]:
     return {"paused": queue_manager.paused}
+
+
+@router.get("/upscale/capabilities")
+async def upscale_capabilities(refresh: bool = False) -> dict[str, Any]:
+    """Is the native RTX VSR path usable on this machine (nvidia-vfx + CuPy + GPU)?"""
+    from calliope.upscale.engine import probe_capabilities
+
+    return {"ok": True, **probe_capabilities(refresh=refresh)}
 
 
 @router.post("/pause")
@@ -139,18 +157,27 @@ async def batch_prompt(project_id: int, payload: BatchPromptRequest) -> dict[str
 
 
 @router.post("/projects/{project_id}/export")
-async def export_film(project_id: int) -> dict[str, Any]:
+async def export_film(
+    project_id: int, payload: ExportFilmRequest | None = None
+) -> dict[str, Any]:
+    body = payload or ExportFilmRequest()
+    source = body.source or (
+        "timeline" if timeline_store.load_timeline(project_id) is not None else "auto"
+    )
     conn = get_db(settings.db_path)
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) AS n FROM clips WHERE project_id = ? AND clip_path IS NOT NULL",
-            (project_id,),
-        ).fetchone()
-        if not row or row["n"] == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="No clips to export — generate videos first",
-            )
+        if source == "auto":
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM clips WHERE project_id = ? AND clip_path IS NOT NULL",
+                (project_id,),
+            ).fetchone()
+            if not row or row["n"] == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No clips to export — generate videos first",
+                )
+        # The timeline path checks its own video track inside the job (the
+        # saved cut may hold images and audio the clips table knows nothing about).
         # Supersede leftover pending exports so a re-Export always starts fresh
         conn.execute(
             """
@@ -164,13 +191,84 @@ async def export_film(project_id: int) -> dict[str, Any]:
         conn.commit()
     finally:
         conn.close()
-    job = queue_manager.enqueue(project_id=project_id, kind="export", payload={})
+    job = queue_manager.enqueue(
+        project_id=project_id, kind="export", payload={"source": source}
+    )
     await event_bus.publish(
         "job.created",
         {
             "job_id": job["id"],
             "kind": "export",
             "message": "Export film",
+            "project_id": project_id,
+        },
+    )
+    return {"ok": True, "job": _job_public(job)}
+
+
+@router.post("/projects/{project_id}/upscale")
+async def upscale_video(project_id: int, payload: UpscaleRequest) -> dict[str, Any]:
+    """Queue a native RTX VSR upscale job for one video file in the assets dir.
+
+    Runs outside the film export: the result is a new MP4 asset that can
+    replace a timeline clip or be added to the cut."""
+    from calliope.upscale.engine import probe_capabilities
+
+    caps = probe_capabilities()
+    if not caps.get("available"):
+        raise HTTPException(
+            status_code=503,
+            detail=caps.get("reason") or "RTX VSR is unavailable on this machine",
+        )
+    try:
+        resolved = Path(payload.asset_path).resolve()
+        resolved.relative_to(Path(settings.assets_dir).resolve())
+    except (ValueError, OSError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Video path is outside the assets directory: {payload.asset_path}",
+        ) from exc
+    if not resolved.is_file():
+        raise HTTPException(status_code=422, detail=f"Video file not found: {payload.asset_path}")
+
+    conn = get_db(settings.db_path)
+    try:
+        if not conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Project not found")
+        # Supersede leftover pending upscales of the SAME source file so a
+        # re-run always starts fresh (other files keep their queue entries).
+        rows = conn.execute(
+            "SELECT id, payload_json FROM jobs WHERE project_id = ? AND kind = 'upscale' "
+            "AND status = 'pending'",
+            (project_id,),
+        ).fetchall()
+        for row in rows:
+            try:
+                old_payload = json.loads(row["payload_json"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                old_payload = {}
+            if old_payload.get("asset_path") == payload.asset_path:
+                conn.execute(
+                    "UPDATE jobs SET status = 'failed', error = 'superseded by new upscale', "
+                    "completed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (row["id"],),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+    job = queue_manager.enqueue(
+        project_id=project_id,
+        kind="upscale",
+        clip_id=payload.clip_id,
+        payload=payload.model_dump(exclude_none=True),
+    )
+    await event_bus.publish(
+        "job.created",
+        {
+            "job_id": job["id"],
+            "kind": "upscale",
+            "message": "RTX VSR upscale",
             "project_id": project_id,
         },
     )
@@ -218,8 +316,8 @@ async def cancel_job(job_id: int) -> dict[str, Any]:
     ok = queue_manager.cancel(job_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Job not cancellable")
-    if job["kind"] == "export":
-        # Export runs local ffmpeg, not Comfy — kill the process instead.
+    if job["kind"] in ("export", "upscale"):
+        # Export and upscale run local ffmpeg, not Comfy — kill the process instead.
         kill_running(job_id)
     else:
         client = ComfyUIClient()

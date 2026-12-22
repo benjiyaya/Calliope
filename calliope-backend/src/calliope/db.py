@@ -268,6 +268,17 @@ CREATE TABLE IF NOT EXISTS shot_capture (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_shot_capture_composition ON shot_capture(composition_id);
+
+-- Video editor timeline: one editable cut per project (the EditorTimelineState
+-- document ported from opentv). Seeded from the project's rendered clips in
+-- playback order the first time it is read; the export renders THIS document
+-- when a row exists and the legacy auto-stitch otherwise. clips[].assetPath
+-- values are absolute and rebased by rebase_stale_asset_paths on folder moves.
+CREATE TABLE IF NOT EXISTS edit_timeline (
+    project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    doc_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -396,6 +407,17 @@ async def migrate_db(db_path: Path) -> None:
     if "ingest_mode" not in project_cols:
         conn.execute(
             "ALTER TABLE projects ADD COLUMN ingest_mode TEXT NOT NULL DEFAULT 'builtin'"
+        )
+    # Director Desk compositions can be bound to a canvas node (a `3D Stage`
+    # card, entity_type='stage') and inherit that canvas's project.
+    shot_cols = {r[1] for r in conn.execute("PRAGMA table_info(shot_composition)").fetchall()}
+    if "canvas_id" not in shot_cols:
+        conn.execute(
+            "ALTER TABLE shot_composition ADD COLUMN canvas_id INTEGER REFERENCES canvas(id) ON DELETE SET NULL"
+        )
+    if "project_id" not in shot_cols:
+        conn.execute(
+            "ALTER TABLE shot_composition ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE"
         )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_projects_ingest_mode ON projects(ingest_mode)"
@@ -566,6 +588,70 @@ def rebase_stale_asset_paths(conn: sqlite3.Connection, data_dir: Path, assets_di
             conn.execute(
                 f"UPDATE {table} SET video_settings_json = ? WHERE id = ?",
                 (json.dumps(data), row["id"]),
+            )
+            count += 1
+    # The video editor timeline stores one absolute media path per clip.
+    rows = conn.execute(
+        "SELECT project_id, doc_json FROM edit_timeline WHERE doc_json IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            doc = json.loads(row["doc_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        clips = doc.get("clips") if isinstance(doc, dict) else None
+        if not isinstance(clips, list):
+            continue
+        changed = False
+        for clip in clips:
+            if not isinstance(clip, dict):
+                continue
+            path = clip.get("assetPath")
+            new = _rebase_path(path, data_dir, assets_dir) if isinstance(path, str) else None
+            if new:
+                clip["assetPath"] = new
+                changed = True
+        if changed:
+            conn.execute(
+                "UPDATE edit_timeline SET doc_json = ? WHERE project_id = ?",
+                (json.dumps(doc), row["project_id"]),
+            )
+            count += 1
+    # Director Desk stage documents embed absolute asset paths (whole-set GLB,
+    # prop GLBs, backdrop, capture snapshots). Walk the known path fields.
+    rows = conn.execute(
+        "SELECT id, scene_json FROM shot_composition WHERE scene_json IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            scene = json.loads(row["scene_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(scene, dict):
+            continue
+        changed = False
+
+        def _rebase_field(obj: Any, key: str) -> None:
+            nonlocal changed
+            if isinstance(obj, dict) and isinstance(obj.get(key), str):
+                new = _rebase_path(obj[key], data_dir, assets_dir)
+                if new:
+                    obj[key] = new
+                    changed = True
+
+        _rebase_field(scene, "glbPath")
+        _rebase_field(scene, "backdropImagePath")
+        for prop in scene.get("props") or []:
+            _rebase_field(prop, "glbPath")
+        for snap in scene.get("snapshots") or []:
+            _rebase_field(snap, "assetPath")
+        for cam in scene.get("cameras") or []:
+            _rebase_field(cam, "lastCapturePath")
+            _rebase_field(cam, "lastCaptureUrl")
+        if changed:
+            conn.execute(
+                "UPDATE shot_composition SET scene_json = ? WHERE id = ?",
+                (json.dumps(scene), row["id"]),
             )
             count += 1
     return count

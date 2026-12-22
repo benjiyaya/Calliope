@@ -64,3 +64,6 @@ class Call:
     attempt: int = 0
     tools_ran: list[str] = field(default_factory=list)
     summary: str = ""
+    # Why the call paused (blocked): 'review' (a review card awaits the user)
+    # or 'input' (ask_user question card). Decides the sentence the user hears.
+    blocked_kind: str | None = None

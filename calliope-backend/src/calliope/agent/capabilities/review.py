@@ -269,12 +269,24 @@ def _save_clip_prompt(conn: Any, clip_id: int, project_id: int, prompt: str) -> 
 
 
 async def _commit_canvas(items: list[dict[str, Any]]) -> dict[str, Any]:
-    """Queue a reviewed canvas card the same way the Regenerate dialog does."""
-    from calliope.comfyui.parser import parse_dynamic_inputs
+    """Queue the reviewed canvas cards the same way the Regenerate dialog does.
+
+    Read first, close, then enqueue per prepared card (each enqueue opens its
+    own connection) and stamp the node pending + job_id so the card tracks its
+    job like a manual run."""
+    from calliope.events.bus import event_bus
     from calliope.queue.manager import queue_manager
     from calliope.routers.playground import ensure_playground_project
 
-    jobs = []
+    from calliope.comfyui.input_map import (
+        prompt_node_id,
+        resolve_input_values,
+        workflow_inputs,
+        workflow_node_ids,
+    )
+
+    prepared: list[dict[str, Any]] = []
+    skipped: list[str] = []
     conn = connect()
     try:
         for item in items:
@@ -293,52 +305,94 @@ async def _commit_canvas(items: list[dict[str, Any]]) -> dict[str, Any]:
                 (node_id,),
             ).fetchone()
             if node is None or node["workflow_id"] is None:
+                skipped.append(f"node {node_id}: not a workflow card")
                 continue
             workflow = conn.execute(
-                "SELECT id, kind, is_enabled, workflow_json FROM workflows WHERE id = ?",
+                "SELECT id, kind, is_enabled, workflow_json, input_schema FROM workflows "
+                "WHERE id = ?",
                 (node["workflow_id"],),
             ).fetchone()
             if workflow is None or not workflow["is_enabled"]:
+                skipped.append(f"node {node_id}: workflow missing or disabled")
                 continue
-            try:
-                nodes = json.loads(workflow["workflow_json"] or "{}")
-            except json.JSONDecodeError:
-                continue
-            prompt_node = None
-            for parsed in parse_dynamic_inputs(nodes if isinstance(nodes, dict) else {}):
-                if parsed.get("role") == "prompt":
-                    prompt_node = str(parsed["nodeId"])
-                    break
+            inputs = workflow_inputs(workflow["workflow_json"], workflow["input_schema"])
+            prompt_node = prompt_node_id(inputs)
             if prompt_node is None:
+                skipped.append(f"node {node_id}: workflow has no text prompt input")
                 continue
             try:
-                values = json.loads(node["input_values_json"] or "{}")
+                stored = json.loads(node["input_values_json"] or "{}")
             except json.JSONDecodeError:
-                values = {}
-            if not isinstance(values, dict):
-                values = {}
-            values = dict(values)
+                stored = {}
+            if not isinstance(stored, dict):
+                stored = {}
+            # Resolve semantic/legacy keys (prompt, width, height) onto node ids
+            # so cards created before the resolver existed still queue correctly.
+            values = resolve_input_values(
+                inputs, stored, workflow_node_ids(workflow["workflow_json"])
+            )
             values[prompt_node] = prompt
             project_id = node["canvas_project_id"]
             if project_id is None:
                 project_id = ensure_playground_project(conn)
-            job = queue_manager.enqueue(
-                project_id=int(project_id),
-                kind=workflow["kind"],
-                workflow_id=int(workflow["id"]),
-                payload={
-                    "input_values": values,
-                    "prompt": prompt,
+            prepared.append(
+                {
+                    "node_id": node_id,
                     "canvas_id": int(node["canvas_id"]),
-                    "source": "canvas",
-                },
+                    "kind": workflow["kind"],
+                    "workflow_id": int(workflow["id"]),
+                    "project_id": int(project_id),
+                    "values": values,
+                    "prompt": prompt,
+                }
             )
-            jobs.append(job)
-        conn.commit()
     finally:
         conn.close()
+
+    jobs: list[dict[str, Any]] = []
+    canvases: list[int] = []
+    for entry in prepared:
+        job = queue_manager.enqueue(
+            project_id=entry["project_id"],
+            kind=entry["kind"],
+            workflow_id=entry["workflow_id"],
+            payload={
+                "input_values": entry["values"],
+                "prompt": entry["prompt"],
+                "canvas_id": entry["canvas_id"],
+                "source": "canvas",
+            },
+        )
+        jobs.append(job)
+        conn = connect()
+        try:
+            conn.execute(
+                "UPDATE canvas_node SET status = 'pending', job_id = ?, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (int(job["id"]), entry["node_id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        if entry["canvas_id"] not in canvases:
+            canvases.append(entry["canvas_id"])
+        await event_bus.publish(
+            "job.created",
+            {
+                "job_id": job["id"],
+                "kind": entry["kind"],
+                "project_id": entry["project_id"],
+                "canvas_id": entry["canvas_id"],
+                "source": "canvas",
+            },
+        )
+    for canvas_id in canvases:
+        await event_bus.publish(
+            "canvas.updated", {"canvas_id": canvas_id, "reason": "node_running"}
+        )
     if not jobs:
-        return {"ok": False, "error": "Nothing to generate."}
+        detail = f" ({'; '.join(skipped[:3])})" if skipped else ""
+        return {"ok": False, "error": f"Nothing to generate.{detail}"}
     return {"ok": True, "jobs": jobs}
 
 

@@ -14,14 +14,16 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 
+from calliope.canvas_layout import compute_compact_auto_layout
 from calliope.comfyui.parser import parse_dynamic_inputs
 from calliope.config import settings
 from calliope.db import get_db, row_to_dict
 from calliope.events.bus import event_bus
 from calliope.queue.manager import queue_manager
 from calliope.routers.playground import PLAYGROUND_STATUS, ensure_playground_project
+from calliope.stage.defaults import blank_stage
 
 router = APIRouter()
 
@@ -33,6 +35,9 @@ ENTITY_COLUMNS = {
     # each clip card on the right of that gap, scenes keep their column.
     "clip": 1000,
     "scene": 1280,
+    # Director Desk cards (entity_type='stage', never auto-seeded) sit left of
+    # the crafted cast columns.
+    "stage": -260,
 }
 # Entity cards are ~190px tall (header + 132px media). 120px rows made them
 # stack on top of each other (the "nodes stacking on one another" bug).
@@ -143,7 +148,7 @@ class NodePatch(BaseModel):
 
 
 class NodeCreate(BaseModel):
-    type: str  # 'workflow' | artifact ('image'/'video'); entity nodes auto-seed
+    type: str  # 'workflow' | artifact ('image'/'video') | 'entity' (stage only)
     title: str | None = None
     # Omit x/y to let the backend place the node (artifact gallery slot).
     x: float | None = None
@@ -155,15 +160,28 @@ class NodeCreate(BaseModel):
     job_id: int | None = None
     status: str = "idle"
     input_values_json: str = "{}"
+    # A "3D Stage" card: type='entity', entity_type='stage'; the backend binds
+    # (or creates) the canvas's stage composition and stamps entity_id.
+    entity_type: str | None = None
+    entity_id: int | None = None
 
     @field_validator("type")
     @classmethod
     def _type_allowed(cls, v: str) -> str:
         # 'image'/'video' = artifact nodes (generated media); entity nodes are
-        # auto-seeded only. Matches the canvas_node CHECK constraint.
-        if v not in ("workflow", "image", "video"):
-            raise ValueError("type must be 'workflow', 'image', or 'video'")
+        # auto-seeded, except the Director Desk 'stage' card. Matches the
+        # canvas_node CHECK constraint.
+        if v not in ("workflow", "image", "video", "entity"):
+            raise ValueError("type must be 'workflow', 'image', 'video', or 'entity'")
         return v
+
+    @model_validator(mode="after")
+    def _entity_scope(self) -> NodeCreate:
+        if self.type == "entity" and self.entity_type != "stage":
+            raise ValueError("entity nodes can only be created for entity_type 'stage'")
+        if self.entity_type == "stage" and self.type != "entity":
+            raise ValueError("entity_type 'stage' requires type 'entity'")
+        return self
 
     @field_validator("title")
     @classmethod
@@ -180,6 +198,10 @@ class NodeCreate(BaseModel):
         except json.JSONDecodeError as exc:
             raise ValueError("input_values_json must be valid JSON") from exc
         return v
+
+
+class NodeDuplicate(BaseModel):
+    node_id: int
 
 
 class EdgeCreate(BaseModel):
@@ -594,6 +616,12 @@ async def patch_node(canvas_id: int, node_id: int, payload: NodePatch) -> dict[s
     return out
 
 
+class RunCard(BaseModel):
+    """Optional body for POST /run: an edited prompt from the param dock."""
+
+    prompt: str | None = None
+
+
 class RegenerateCard(BaseModel):
     prompt: str
 
@@ -616,17 +644,12 @@ def _object_json(raw: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _prompt_node_id(workflow_json: str) -> str | None:
-    try:
-        nodes = json.loads(workflow_json)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(nodes, dict):
-        return None
-    for item in parse_dynamic_inputs(nodes):
-        if item.get("role") == "prompt":
-            return str(item["nodeId"])
-    return None
+def _prompt_node_id(workflow_json: str, input_schema: Any = None) -> str | None:
+    """Prompt slot of a workflow — canonical (Input:prompt) role first, then the
+    legacy/odd-tag fallbacks shared with the canvas agent tools."""
+    from calliope.comfyui.input_map import prompt_node_id, workflow_inputs
+
+    return prompt_node_id(workflow_inputs(workflow_json, input_schema))
 
 
 @router.post("/{canvas_id}/nodes/{node_id}/regenerate")
@@ -678,15 +701,22 @@ async def regenerate_node(
         if workflow_id is None:
             raise HTTPException(status_code=422, detail="This card has no workflow to run")
         workflow = conn.execute(
-            "SELECT id, kind, is_enabled, workflow_json FROM workflows WHERE id = ?",
+            "SELECT id, kind, is_enabled, workflow_json, input_schema FROM workflows "
+            "WHERE id = ?",
             (workflow_id,),
         ).fetchone()
         if not workflow or not workflow["is_enabled"]:
             raise HTTPException(status_code=422, detail="Workflow is missing or disabled")
-        prompt_node = _prompt_node_id(workflow["workflow_json"])
+        from calliope.comfyui.input_map import prompt_node_id, resolve_input_values
+        from calliope.comfyui.input_map import workflow_inputs, workflow_node_ids
+
+        inputs = workflow_inputs(workflow["workflow_json"], workflow["input_schema"])
+        prompt_node = prompt_node_id(inputs)
         if prompt_node is None:
             raise HTTPException(status_code=422, detail="Workflow has no prompt input")
-        values = dict(values)
+        values = resolve_input_values(
+            inputs, values, workflow_node_ids(workflow["workflow_json"])
+        )
         values[prompt_node] = payload.prompt
         project_id = canvas["project_id"]
         if project_id is None:
@@ -706,6 +736,21 @@ async def regenerate_node(
             "source": "canvas",
         },
     )
+    # Regenerating an artifact moves the producing workflow card's tracking to
+    # the new job, so the workflow → output wire follows the newer image.
+    old_job_id = node.get("job_id") if node.get("type") in ("image", "video") else None
+    if old_job_id is not None:
+        conn = get_db(settings.db_path)
+        try:
+            conn.execute(
+                "UPDATE canvas_node SET status = 'pending', job_id = ?, "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE canvas_id = ? AND type = 'workflow' AND job_id = ? AND deleted = 0",
+                (int(job_row["id"]), canvas_id, int(old_job_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     await event_bus.publish(
         "job.created",
         {
@@ -716,11 +761,16 @@ async def regenerate_node(
             "source": "canvas",
         },
     )
+    await event_bus.publish(
+        "canvas.updated", {"canvas_id": canvas_id, "reason": "node_running"}
+    )
     return {"ok": True, "job": {"id": job_row["id"]}}
 
 
 @router.post("/{canvas_id}/nodes/{node_id}/run")
-async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
+async def run_workflow_node(
+    canvas_id: int, node_id: int, payload: RunCard | None = None
+) -> dict[str, Any]:
     """Run a workflow node — the manual UI queue path.
 
     Data edges resolve their source's media onto the workflow's role slots
@@ -746,7 +796,8 @@ async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
         if node.get("type") != "workflow" or node.get("workflow_id") is None:
             raise HTTPException(status_code=422, detail="This node is not a workflow node")
         workflow = conn.execute(
-            "SELECT id, kind, is_enabled, workflow_json FROM workflows WHERE id = ?",
+            "SELECT id, kind, is_enabled, workflow_json, input_schema FROM workflows "
+            "WHERE id = ?",
             (node["workflow_id"],),
         ).fetchone()
         if not workflow or not workflow["is_enabled"]:
@@ -755,13 +806,29 @@ async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
         # Role slots: each incoming data edge feeds its role the source's
         # media. Explicit dst_comfy_node_id wins; otherwise resolve the role
         # from the workflow's (Input:role) title tags.
+        from calliope.comfyui.input_map import resolve_input_values, workflow_inputs
+        from calliope.comfyui.input_map import workflow_node_ids
+
+        schema_inputs = workflow_inputs(workflow["workflow_json"], workflow["input_schema"])
         inputs = parse_dynamic_inputs(json.loads(workflow["workflow_json"]))
         role_to_node = {
             str(item.get("role")): str(item["nodeId"])
             for item in inputs
             if item.get("role")
         }
-        values = dict(_object_json(node.get("input_values_json")))
+        values = resolve_input_values(
+            schema_inputs,
+            _object_json(node.get("input_values_json")),
+            workflow_node_ids(workflow["workflow_json"]),
+        )
+        # An edit from the param dock wins over the stored prompt, and is kept
+        # on the card so the dock shows it again next time.
+        prompt_node = _prompt_node_id(workflow["workflow_json"], workflow["input_schema"])
+        edited_prompt = (payload.prompt or "").strip() if payload is not None else ""
+        saved_values: str | None = None
+        if edited_prompt and prompt_node is not None:
+            values[prompt_node] = edited_prompt
+            saved_values = json.dumps(values)
         problems: list[str] = []
         edges = conn.execute(
             """
@@ -785,16 +852,22 @@ async def run_workflow_node(canvas_id: int, node_id: int) -> dict[str, Any]:
         if problems:
             raise HTTPException(status_code=422, detail="; ".join(problems))
 
-        prompt_node = _prompt_node_id(workflow["workflow_json"])
         prompt = str(values.get(prompt_node) or "") if prompt_node is not None else ""
         project_id = canvas["project_id"]
         if project_id is None:
             project_id = ensure_playground_project(conn)
         kind = workflow["kind"]
-        conn.execute(
-            "UPDATE canvas_node SET status = 'pending', job_id = NULL WHERE id = ?",
-            (node_id,),
-        )
+        if saved_values is not None:
+            conn.execute(
+                "UPDATE canvas_node SET status = 'pending', job_id = NULL, "
+                "input_values_json = ? WHERE id = ?",
+                (saved_values, node_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE canvas_node SET status = 'pending', job_id = NULL WHERE id = ?",
+                (node_id,),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -849,6 +922,22 @@ def _edge_source_media(conn: sqlite3.Connection, canvas_id: int, src_node_id: in
     if node["type"] != "entity" or node["entity_id"] is None:
         return None
     entity_type = node["entity_type"]
+    if entity_type == "stage":
+        # A Director Desk stage card feeds its latest captured snapshot.
+        comp = conn.execute(
+            "SELECT scene_json FROM shot_composition WHERE id = ?", (int(node["entity_id"]),)
+        ).fetchone()
+        if comp is None:
+            return None
+        try:
+            scene = json.loads(comp["scene_json"] or "{}")
+        except json.JSONDecodeError:
+            return None
+        snaps = scene.get("snapshots") if isinstance(scene, dict) else None
+        if isinstance(snaps, list) and snaps and isinstance(snaps[0], dict):
+            path = snaps[0].get("assetPath")
+            return str(path) if path else None
+        return None
     table = {
         "character": "characters",
         "location": "locations",
@@ -873,66 +962,106 @@ def _edge_source_media(conn: sqlite3.Connection, canvas_id: int, src_node_id: in
 
 @router.post("/{canvas_id}/tidy")
 async def tidy_canvas(canvas_id: int) -> dict[str, Any]:
-    """Re-layout every node into clean columns/grids (repairs canvases whose
-    nodes drifted or stacked). Entity types get one column each, stacked
-    top-down; artifacts fill a 3-col grid to the right; workflow nodes sit
-    between scenes and the artifact grid. User-moved positions are reset —
-    that is the point of Tidy."""
+    """Re-layout every live node with opentv's compact auto-layout (layered
+    columns by dependency level, barycenter-ordered within each column).
+    User-moved positions are reset — that is the point of Tidy."""
     conn = get_db(settings.db_path)
     try:
         if not conn.execute("SELECT id FROM canvas WHERE id = ?", (canvas_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Canvas not found")
-        nodes = conn.execute(
-            "SELECT id, type, entity_type FROM canvas_node "
-            "WHERE canvas_id = ? AND deleted = 0 ORDER BY id",
-            (canvas_id,),
-        ).fetchall()
+        nodes = [
+            row_to_dict(r)
+            for r in conn.execute(
+                "SELECT * FROM canvas_node WHERE canvas_id = ? AND deleted = 0 ORDER BY id",
+                (canvas_id,),
+            ).fetchall()
+        ]
+        live_ids = {int(n["id"]) for n in nodes}
+        edges = [
+            {"source": int(r["src_node_id"]), "target": int(r["dst_node_id"])}
+            for r in conn.execute(
+                "SELECT src_node_id, dst_node_id FROM canvas_edge WHERE canvas_id = ? ORDER BY id",
+                (canvas_id,),
+            ).fetchall()
+            if int(r["src_node_id"]) in live_ids and int(r["dst_node_id"]) in live_ids
+        ]
+        layout = compute_compact_auto_layout(nodes, edges)
+        now = _now()
         moved = 0
-        # Entity columns: stack each type top-down in its own column.
-        col_y: dict[str, float] = {}
-        for n in nodes:
-            if n["type"] != "entity":
-                continue
-            et = n["entity_type"] or "character"
-            x = ENTITY_COLUMNS.get(et, 80)
-            y = col_y.get(et, 80.0)
-            conn.execute(
-                "UPDATE canvas_node SET x = ?, y = ?, updated_at = ? WHERE id = ?",
-                (x, y, _now(), n["id"]),
-            )
-            col_y[et] = y + ENTITY_ROW_HEIGHT
-            moved += 1
-        # Workflow nodes: a column between scenes and the artifact grid.
-        wf_y = 80.0
-        for n in nodes:
-            if n["type"] != "workflow":
+        for node in nodes:
+            pos = layout.get(int(node["id"]))
+            if pos is None:
                 continue
             conn.execute(
                 "UPDATE canvas_node SET x = ?, y = ?, updated_at = ? WHERE id = ?",
-                (1480, wf_y, _now(), n["id"]),
+                (pos[0], pos[1], now, int(node["id"])),
             )
-            wf_y += 200.0
-            moved += 1
-        # Artifacts: 3-col grid to the right.
-        idx = 0
-        for n in nodes:
-            if n["type"] not in ("image", "video"):
-                continue
-            col = idx % ARTIFACT_GRID_COLS
-            row = idx // ARTIFACT_GRID_COLS
-            x = ARTIFACT_GRID_X + col * ARTIFACT_COL_WIDTH
-            y = 80.0 + row * ARTIFACT_ROW_HEIGHT
-            conn.execute(
-                "UPDATE canvas_node SET x = ?, y = ?, updated_at = ? WHERE id = ?",
-                (x, y, _now(), n["id"]),
-            )
-            idx += 1
             moved += 1
         conn.commit()
     finally:
         conn.close()
     await event_bus.publish("canvas.updated", {"canvas_id": canvas_id, "reason": "tidied"})
     return {"ok": True, "moved": moved}
+
+
+@router.post("/{canvas_id}/nodes/duplicate")
+async def duplicate_node(canvas_id: int, payload: NodeDuplicate) -> dict[str, Any]:
+    """Copy an artifact or workflow node beside its source (offset +36,+36).
+
+    The copy never inherits job_id (the artifact-per-job unique index would
+    collide) or entity refs, and a duplicated workflow node starts idle.
+    """
+    conn = get_db(settings.db_path)
+    try:
+        if not conn.execute("SELECT id FROM canvas WHERE id = ?", (canvas_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Canvas not found")
+        source = conn.execute(
+            "SELECT * FROM canvas_node WHERE id = ? AND canvas_id = ? AND deleted = 0",
+            (payload.node_id, canvas_id),
+        ).fetchone()
+        if not source:
+            raise HTTPException(status_code=404, detail="Node not found in this canvas")
+        if source["type"] not in ("image", "video", "workflow"):
+            raise HTTPException(
+                status_code=422, detail="Only artifact or workflow nodes can be duplicated"
+            )
+        status = "idle" if source["type"] == "workflow" else source["status"]
+        now = _now()
+        cur = conn.execute(
+            """
+            INSERT INTO canvas_node
+                (canvas_id, type, title, x, y, width, height, workflow_id,
+                 artifact_path, job_id, status, input_values_json,
+                 entity_type, entity_id, deleted, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, 0, ?, ?)
+            """,
+            (
+                canvas_id,
+                source["type"],
+                source["title"],
+                float(source["x"] or 0) + 36,
+                float(source["y"] or 0) + 36,
+                source["width"],
+                source["height"],
+                source["workflow_id"],
+                source["artifact_path"],
+                status,
+                source["input_values_json"],
+                now,
+                now,
+            ),
+        )
+        node_id = int(cur.lastrowid)
+        conn.commit()
+        out = row_to_dict(
+            conn.execute("SELECT * FROM canvas_node WHERE id = ?", (node_id,)).fetchone()
+        )
+    finally:
+        conn.close()
+    await event_bus.publish(
+        "canvas.updated", {"canvas_id": canvas_id, "reason": "node_duplicated"}
+    )
+    return out
 
 
 @router.post("/{canvas_id}/nodes")
@@ -955,6 +1084,15 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
             # Register the path under the canvas's owning scope so folder-move
             # rebasing catches it (entity/artifact paths may outlive the canvas).
             _register_artifact_path(conn, canvas_id, payload.artifact_path)
+        entity_type = payload.entity_type if payload.type == "entity" else None
+        entity_id = payload.entity_id
+        node_title = payload.title
+        if payload.type == "entity" and entity_type == "stage":
+            canvas_row = conn.execute(
+                "SELECT id, project_id FROM canvas WHERE id = ?", (canvas_id,)
+            ).fetchone()
+            entity_id = _stage_composition_for_canvas(conn, canvas_row)
+            node_title = node_title or "3D Stage"
         x, y = payload.x, payload.y
         if x is None or y is None:
             # No position given: place via the shared artifact-slot layout so
@@ -966,13 +1104,14 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
                 INSERT INTO canvas_node
                     (canvas_id, type, title, x, y, width, height, workflow_id,
                      artifact_path, job_id, status, input_values_json,
+                     entity_type, entity_id,
                      created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     canvas_id,
                     payload.type,
-                    payload.title,
+                    node_title,
                     x,
                     y,
                     payload.width,
@@ -982,6 +1121,8 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
                     payload.job_id,
                     payload.status,
                     payload.input_values_json,
+                    entity_type,
+                    entity_id,
                     _now(),
                     _now(),
                 ),
@@ -1014,6 +1155,31 @@ async def create_node(canvas_id: int, payload: NodeCreate) -> dict[str, Any]:
     return out
 
 
+def _stage_composition_for_canvas(conn, canvas_row) -> int:
+    """The canvas's stage composition id (one per canvas; created on demand)."""
+    existing = conn.execute(
+        "SELECT id FROM shot_composition WHERE canvas_id = ? ORDER BY id LIMIT 1",
+        (canvas_row["id"],),
+    ).fetchone()
+    if existing:
+        return int(existing["id"])
+    cur = conn.execute(
+        """
+        INSERT INTO shot_composition
+            (canvas_id, project_id, title, scene_json, created_at, updated_at)
+        VALUES (?, ?, '3D Stage', ?, ?, ?)
+        """,
+        (
+            canvas_row["id"],
+            canvas_row["project_id"],
+            json.dumps(blank_stage()),
+            _now(),
+            _now(),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
 def _register_artifact_path(conn, canvas_id: int, path: str) -> None:
     """Artifact paths under a project canvas are project assets; sandbox ones
     live in the scratch. Nothing to do today beyond keeping the column — the
@@ -1039,10 +1205,11 @@ def _get_node_or_404(conn, canvas_id: int, node_id: int):
 
 def _has_image_source(node) -> bool:
     """Nodes that can feed a data edge: artifacts with a path, or entity
-    nodes backed by a reference image (characters, locations, items)."""
+    nodes backed by a reference image (characters, locations, items, and a
+    Director Desk stage card whose snapshots / synced captures feed the graph)."""
     if node["artifact_path"]:
         return True
-    if node["type"] == "entity" and node["entity_type"] in ("character", "location", "item"):
+    if node["type"] == "entity" and node["entity_type"] in ("character", "location", "item", "stage"):
         return True
     return False
 
