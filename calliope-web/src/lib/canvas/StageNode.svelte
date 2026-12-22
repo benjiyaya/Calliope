@@ -61,6 +61,7 @@
 
 <NodeFrame
 	nodeId={data.canvasNodeId}
+	testId="stage-card"
 	title={data.title}
 	kind="stage"
 	kindLabel="3D stage"

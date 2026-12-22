@@ -12,6 +12,8 @@
 
 	interface Props {
 		nodeId?: number;
+		/** data-testid for the card root (stage cards keep 'stage-card'). */
+		testId?: string;
 		title: string;
 		kind: 'entity' | 'image' | 'video' | 'workflow' | 'stage';
 		kindLabel?: string;
@@ -35,6 +37,7 @@
 
 	let {
 		nodeId,
+		testId = 'canvas-node',
 		title,
 		kind,
 		kindLabel,
@@ -61,7 +64,7 @@
 
 <div
 	class={['cv-node', `cv-node-${kind}`, { selected, running, failed }]}
-	data-testid="canvas-node"
+	data-testid={testId}
 	data-node-id={nodeId}
 >
 	{#if sourceHandleId}
