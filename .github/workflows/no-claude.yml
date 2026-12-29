@@ -32,9 +32,8 @@ jobs:
       - name: Check the pull request
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          pull_request: ${{ github.event.pull_request.number || inputs.pull_request }}
           script: |
-            const number = Number(core.getInput('pull_request'));
+            const number = Number(process.env.PULL_REQUEST);
             if (!number) {
               core.setFailed('No pull request to check.');
               return;
@@ -104,3 +103,5 @@ jobs:
               await github.rest.pulls.update({ ...base, state: 'closed' });
             }
             core.setFailed(`Pull request #${number} was made with Claude Code: ${reasons.length} signal(s).`);
+        env:
+          PULL_REQUEST: ${{ github.event.pull_request.number || inputs.pull_request }}
