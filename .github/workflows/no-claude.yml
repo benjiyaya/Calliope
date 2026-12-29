@@ -73,8 +73,10 @@ jobs:
             if (reasons.length === 0) return;
 
             // Close first, so nothing cosmetic can leave the pull request open.
+            let closedByCheck = false;
             if (pr.state === 'open') {
               await github.rest.pulls.update({ ...base, state: 'closed' });
+              closedByCheck = true;
             }
 
             const label = 'claude-code';
@@ -97,11 +99,12 @@ jobs:
             if (!comments.some((c) => (c.body || '').includes(MARKER))) {
               const body = [
                 MARKER,
-                '**Closed by the repository\'s license check.** This pull request was made with Claude Code or a Claude model:',
+                '**Not accepted under this repository\'s license.** This pull request was made with Claude Code or a Claude model:',
                 '',
                 ...reasons.map((r) => `- ${r}`),
                 '',
                 'The [Calliope License](https://github.com/benjiyaya/Calliope/blob/main/LICENSE) does not permit Claude Code or Claude models to read, use or modify this repository, so changes produced with them cannot be accepted. See [CONTRIBUTING.md](https://github.com/benjiyaya/Calliope/blob/main/CONTRIBUTING.md).',
+                ...(closedByCheck ? ['', 'It was closed by the license check.'] : []),
                 '',
                 'A version of this change written without Claude is welcome.',
               ].join('\n');
