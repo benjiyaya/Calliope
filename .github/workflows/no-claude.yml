@@ -19,6 +19,7 @@ on:
 
 permissions:
   pull-requests: write
+  issues: write
 
 concurrency:
   group: no-claude-${{ github.event.pull_request.number || github.event.inputs.pull_request }}
@@ -71,6 +72,11 @@ jobs:
             core.info(reasons.length ? reasons.join('\n') : 'No Claude Code signals.');
             if (reasons.length === 0) return;
 
+            // Close first, so nothing cosmetic can leave the pull request open.
+            if (pr.state === 'open') {
+              await github.rest.pulls.update({ ...base, state: 'closed' });
+            }
+
             const label = 'claude-code';
             await github.rest.issues.getLabel({ owner: base.owner, repo: base.repo, name: label }).catch(() =>
               github.rest.issues.createLabel({
@@ -99,9 +105,6 @@ jobs:
               await github.rest.issues.createComment({ ...issue, body });
             }
 
-            if (pr.state === 'open') {
-              await github.rest.pulls.update({ ...base, state: 'closed' });
-            }
             core.setFailed(`Pull request #${number} was made with Claude Code: ${reasons.length} signal(s).`);
         env:
           PULL_REQUEST: ${{ github.event.pull_request.number || inputs.pull_request }}
