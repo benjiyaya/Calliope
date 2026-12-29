@@ -79,12 +79,15 @@ jobs:
 
             const label = 'claude-code';
             await github.rest.issues.getLabel({ owner: base.owner, repo: base.repo, name: label }).catch(() =>
+              // Another run may have created the label first.
               github.rest.issues.createLabel({
                 owner: base.owner,
                 repo: base.repo,
                 name: label,
                 color: 'D73A49',
                 description: 'Made with Claude Code - not accepted (see LICENSE)',
+              }).catch((e) => {
+                if (e.status !== 422) throw e;
               })
             );
             await github.rest.issues.addLabels({ ...issue, labels: [label] });
