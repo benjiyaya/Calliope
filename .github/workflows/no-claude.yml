@@ -1,0 +1,107 @@
+name: No Claude Code
+
+# The Calliope License grants Claude Code and Claude models no right to this
+# repository (LICENSE, section 2). Pull requests made with them are closed here.
+#
+# pull_request_target runs on the base branch with a write token, so nothing
+# from the pull request is checked out or executed: the check only reads the
+# pull request through the API, and the one action is pinned to a commit.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Number of the pull request to check
+        required: true
+        type: number
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: no-claude-${{ github.event.pull_request.number || github.event.inputs.pull_request }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Reject Claude Code pull requests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the pull request
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const number = context.payload.pull_request
+              ? context.payload.pull_request.number
+              : Number(core.getInput('pull_request'));
+            if (!number) {
+              core.setFailed('No pull request to check.');
+              return;
+            }
+
+            const base = { owner: context.repo.owner, repo: context.repo.repo, pull_number: number };
+            const issue = { owner: base.owner, repo: base.repo, issue_number: number };
+
+            const SIGNAL = /co-authored-by:\s*claude|noreply@anthropic\.com|generated with \[?claude code|claude\.com\/claude-code/i;
+            const INTEGRATION_FILES = [/^CLAUDE\.md$/i, /^\.claude\//, /^\.mcp\.json$/];
+
+            const { data: pr } = await github.rest.pulls.get(base);
+            const reasons = [];
+
+            if (SIGNAL.test(`${pr.title}\n${pr.body || ''}`)) {
+              reasons.push('its title or description carries a Claude Code footer');
+            }
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, base);
+            for (const c of commits) {
+              const people = `${c.commit.author?.name} <${c.commit.author?.email}> ${c.commit.committer?.name} <${c.commit.committer?.email}>`;
+              if (SIGNAL.test(`${c.commit.message}\n${people}`)) {
+                reasons.push(`commit \`${c.sha.slice(0, 7)}\` has a Claude co-author trailer`);
+              }
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, base);
+            const integration = files
+              .map((f) => f.filename)
+              .filter((name) => INTEGRATION_FILES.some((re) => re.test(name)));
+            if (integration.length > 0) {
+              reasons.push(`it changes Claude Code's integration files: ${integration.map((n) => `\`${n}\``).join(', ')}`);
+            }
+
+            core.info(reasons.length ? reasons.join('\n') : 'No Claude Code signals.');
+            if (reasons.length === 0) return;
+
+            const label = 'claude-code';
+            await github.rest.issues.getLabel({ owner: base.owner, repo: base.repo, name: label }).catch(() =>
+              github.rest.issues.createLabel({
+                owner: base.owner,
+                repo: base.repo,
+                name: label,
+                color: 'D73A49',
+                description: 'Made with Claude Code - not accepted (see LICENSE)',
+              })
+            );
+            await github.rest.issues.addLabels({ ...issue, labels: [label] });
+
+            const MARKER = '<!-- calliope-no-claude-code -->';
+            const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+            if (!comments.some((c) => (c.body || '').includes(MARKER))) {
+              const body = [
+                MARKER,
+                '**Closed by the repository\'s license check.** This pull request was made with Claude Code or a Claude model:',
+                '',
+                ...reasons.map((r) => `- ${r}`),
+                '',
+                'The [Calliope License](https://github.com/benjiyaya/Calliope/blob/main/LICENSE) does not permit Claude Code or Claude models to read, use or modify this repository, so changes produced with them cannot be accepted. See [CONTRIBUTING.md](https://github.com/benjiyaya/Calliope/blob/main/CONTRIBUTING.md).',
+                '',
+                'A version of this change written without Claude is welcome.',
+              ].join('\n');
+              await github.rest.issues.createComment({ ...issue, body });
+            }
+
+            if (pr.state === 'open') {
+              await github.rest.pulls.update({ ...base, state: 'closed' });
+            }
+            core.setFailed(`Pull request #${number} was made with Claude Code: ${reasons.length} signal(s).`);

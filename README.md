@@ -271,9 +271,14 @@ silently dropped and the command still exits 0.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+Calliope is licensed under the **Calliope License 1.0**: the MIT License plus one added condition, the **AI Restriction** ([LICENSE](LICENSE)).
 
-Parts of the Video Editor and the 3D Scene Mockup (and, as they land, the canvas UI) are ported from [nexu-io/opentv](https://github.com/nexu-io/opentv) (Apache-2.0). Those files keep their Apache-2.0 license and carry an attribution header; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Claude Code and Claude models are granted no license.** That covers every model, agent, product and service of Anthropic PBC: none of them may read, use, modify, or be trained on this repository.
+- **Nobody may give this repository to them**, by running Claude Code on it, submitting it to a Claude model, or using it as training data for one.
+- **Changes made with Claude Code or a Claude model are not accepted.** Pull requests made with them are closed automatically.
+- Text and data mining rights are expressly reserved.
+
+Everyone else keeps the full MIT rights. Parts of the Video Editor and the 3D Scene Mockup (and, as they land, the canvas UI) are ported from [nexu-io/opentv](https://github.com/nexu-io/opentv) (Apache-2.0). Those files keep their Apache-2.0 license and carry an attribution header; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Repo layout
 

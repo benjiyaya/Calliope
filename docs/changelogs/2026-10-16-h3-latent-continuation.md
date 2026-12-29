@@ -1,6 +1,6 @@
 # Calliope 1.6.0 — continue a clip from the previous clip's H3 latent
 
-Release **v1.6.0**, 2026-10-16. Together with the [CLI authoring bridge](./2026-10-06-cli-authoring-bridge.md). Includes merged [PR #97](https://github.com/benjiyaya/Calliope/pull/97) by @Pendair (merge `3bc456c`).
+Release **v1.6.0**, 2026-10-16. Together with the [CLI authoring bridge](./2026-10-06-cli-authoring-bridge.md). Includes merged [PR #97](https://github.com/benjiyaya/Calliope/pull/97) (merge `3bc456c`).
 
 A clip can continue the clip before it when the workflow uses [ComfyUI-H3-Motion-Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context). Calliope pins the previous clip's saved audio-video latent at the head of the new clip, so motion and sound carry across the join. Workflows without that Load/Save latent pair render and export exactly as they do today.
 

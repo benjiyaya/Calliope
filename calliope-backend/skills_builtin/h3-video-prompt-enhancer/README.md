@@ -47,7 +47,7 @@ skills/
 
 Restart / refresh the agent's skill catalog if it does not appear. The skill auto-triggers when you attach media and describe a video idea.
 
-### For Any File-Based Agent (Claude, Codex, Hermes, etc.)
+### For Any File-Based Agent (Codex, Hermes, etc.)
 
 The `SKILL.md` and reference files are standard Markdown — load them as system context or project rules in any agent that supports file-based instructions.
 

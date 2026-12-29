@@ -1,6 +1,7 @@
-MIT License
+Calliope License 1.0
+====================
 
-Copyright (c) 2026 Benjiyaya
+Copyright (c) 2026 Benjiyaya. All rights reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9,8 +10,37 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+2. AI Restriction.
+
+   a. "Restricted AI" means Claude Code; every model, agent, product and
+      service in the Claude family; and any other model, agent, product or
+      service developed or offered by Anthropic PBC, its affiliates, or their
+      successors or rebrands.
+
+   b. This license does not extend to Anthropic PBC or its affiliates as to
+      Restricted AI, and it grants no right to Restricted AI. Restricted AI may
+      not read, access, use, copy, modify, or create derivative works of the
+      Software.
+
+   c. No recipient of this license may provide the Software, in whole or in
+      part, to Restricted AI. This forbids running Claude Code on it, submitting
+      it to a Claude model, and using it as training, fine-tuning, evaluation,
+      distillation or retrieval data for Restricted AI.
+
+   d. No recipient of this license may use Restricted AI to read, modify or
+      generate modifications of the Software. Modifications made with Restricted
+      AI are not accepted into this repository.
+
+   e. Text and data mining rights in the Software are expressly reserved,
+      including under Article 4(3) of Directive (EU) 2019/790, section 29A of
+      the Copyright, Designs and Patents Act 1988 (United Kingdom), and
+      Article 30-4 of the Copyright Act (Japan).
+
+3. Third-party components keep their own licenses, as listed in
+   THIRD_PARTY_NOTICES.md.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
