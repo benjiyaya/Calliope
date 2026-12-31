@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from calliope.agent.continuity import (
     continuity_lock_text,
     ensure_continuity_plan,
 )
+from calliope.authoring.context import set_context
 from calliope.config import settings
 from calliope.db import get_db
 
@@ -134,6 +137,82 @@ def test_plan_refreshes_on_script_change_and_skips_when_fresh(client, monkeypatc
     stored = json.loads(raw)
     assert "refreshed" not in stored
     assert stored["based_on"] == refreshed["based_on"]
+
+
+def test_model_cannot_override_clip_windows(client, monkeypatch):
+    pid = _mk_project(client, "Timing")
+    first = _clip_id(pid, _add_scene(client, pid, 1)["id"])
+    second = _clip_id(pid, _add_scene(client, pid, 2)["id"])
+    conn = get_db(settings.db_path)
+    try:
+        conn.execute("UPDATE clips SET duration_sec = 3 WHERE project_id = ?", (pid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    async def model(board):
+        return {
+            "shots": [
+                {"clip_id": second, "window": "", "camera": "pan"},
+                {"clip_id": first, "window": "00:00.000-00:06.000"},
+            ]
+        }
+
+    monkeypatch.setattr("calliope.agent.continuity._llm_plan", model)
+    plan = asyncio.run(ensure_continuity_plan(pid))
+    assert [(s["clip_id"], s["window"]) for s in plan["shots"]] == [
+        (first, "00:00.000-00:03.000"),
+        (second, "00:03.000-00:06.000"),
+    ]
+    assert plan["shots"][1]["camera"] == "pan"
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["upgrade", "duration-edit"])
+def test_retiming_preserves_authored_context_without_model(client, monkeypatch, legacy):
+    pid = _mk_project(client, "Retiming")
+    first = _clip_id(pid, _add_scene(client, pid, 1)["id"])
+    second = _clip_id(pid, _add_scene(client, pid, 2)["id"])
+
+    calls = []
+
+    async def model(board):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("model offline")
+        return {"shots": [{"clip_id": second, "camera": "pan"}]}
+
+    monkeypatch.setattr("calliope.agent.continuity._llm_plan", model)
+    initial = asyncio.run(ensure_continuity_plan(pid))
+    original_window = initial["shots"][0]["window"]
+    conn = get_db(settings.db_path)
+    try:
+        if legacy:
+            # Old plans used only the content fingerprint and accepted model windows.
+            initial["based_on"] = "b0f7fe431885b4df"
+            initial["shots"][0]["window"] = "wrong"
+            conn.execute(
+                "UPDATE projects SET continuity_json = ? WHERE id = ?",
+                (json.dumps(initial), pid),
+            )
+        else:
+            conn.execute("UPDATE clips SET duration_sec = 2.5 WHERE id = ?", (first,))
+        set_context(conn, pid, overview={"style": "ink"}, requirements={"camera": "fixed"})
+        conn.commit()
+    finally:
+        conn.close()
+
+    plan = asyncio.run(ensure_continuity_plan(pid))
+    assert plan["refreshed"] is True
+    cached = asyncio.run(ensure_continuity_plan(pid))
+    assert cached["refreshed"] is False
+    assert cached["overview"] == {"style": "ink"}
+    assert cached["requirements"] == {"camera": "fixed"}
+    assert cached["shots"][1]["camera"] == "pan"
+    assert calls == [1]
+    if legacy:
+        assert cached["shots"][0]["window"] == original_window
+    else:
+        assert "00:02.500-" in continuity_lock_text(cached, second)
 
 
 def test_dead_plan_model_returns_deterministic_plan(client, monkeypatch):

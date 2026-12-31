@@ -35,7 +35,6 @@ REQUIREMENT_KEYS = (
     "scene",
 )
 SHOT_KEYS = (
-    "window",
     "action",
     "speakers",
     "camera",
@@ -68,7 +67,6 @@ Return a single JSON object and nothing else:
   "shots": [
     {
       "clip_id": 0,
-      "window": "00:00.000-00:06.000",
       "action": "",
       "speakers": "",
       "camera": "",
@@ -234,10 +232,14 @@ def load_board(project_id: int) -> dict[str, Any]:
         conn.close()
 
 
+def _clip_duration(clip: dict[str, Any]) -> float:
+    return float(clip.get("duration_sec") or 6)
+
+
 def basis_hash(
     board: dict[str, Any], live_refs: dict[int, list[str]] | None = None
 ) -> str:
-    """Fingerprint of script text, clip order, and reference paths."""
+    """Fingerprint of script text, clip order and timing, and reference paths."""
     clips = []
     for clip in board["clips"]:
         clips.append(
@@ -282,7 +284,10 @@ def basis_hash(
         sort_keys=True,
         ensure_ascii=False,
     )
-    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+    # Keep the legacy content hash so retiming never replaces authored context.
+    content = hashlib.sha256(payload.encode()).hexdigest()[:16]
+    durations = json.dumps([_clip_duration(clip) for clip in board["clips"]])
+    return f"{content}:{hashlib.sha256(durations.encode()).hexdigest()[:16]}"
 
 
 def deterministic_plan(board: dict[str, Any]) -> dict[str, Any]:
@@ -294,7 +299,7 @@ def deterministic_plan(board: dict[str, Any]) -> dict[str, Any]:
     cursor = 0.0
     shots = []
     for clip in board["clips"]:
-        dur = float(clip.get("duration_sec") or 6)
+        dur = _clip_duration(clip)
         start, end = cursor, cursor + dur
         cursor = end
         action = (clip.get("description") or clip.get("action") or clip.get("heading") or "").strip()
@@ -335,7 +340,7 @@ def deterministic_plan(board: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_plan(raw: dict[str, Any], board: dict[str, Any]) -> dict[str, Any]:
-    """Coerce a model plan onto the board's clip ids. Missing shots stay stubs."""
+    """Merge model details while keeping the board's clip ids, order and windows."""
     base = deterministic_plan(board)
     overview = raw.get("overview") if isinstance(raw.get("overview"), dict) else {}
     for key in OVERVIEW_KEYS:
@@ -427,6 +432,7 @@ def _board_digest(board: dict[str, Any]) -> str:
             realized = f" REALIZED footage={clip['clip_path']}"
         lines.append(
             f"- clip_id={clip['id']} #{clip.get('scene_order')}.{clip.get('order_index')} "
+            f"duration_sec={_clip_duration(clip)} "
             f"{clip.get('heading') or ''}{realized}"
         )
         lines.append(f"  description: {clip.get('description') or ''}")
@@ -514,9 +520,15 @@ async def ensure_continuity_plan(
     board = load_board(project_id)
     basis = basis_hash(board, live_refs)
     stored = _parse_stored(board["project"].get("continuity_json"))
-    if stored and not force and stored.get("based_on") == basis:
-        stored["refreshed"] = False
-        return stored
+    if stored and not force:
+        previous = str(stored.get("based_on") or "")
+        if previous.partition(":")[0] == basis.partition(":")[0]:
+            if previous != basis:
+                stored["shots"] = normalize_plan(stored, board)["shots"]
+                stored["based_on"] = basis
+                _persist(project_id, stored)
+            stored["refreshed"] = previous != basis
+            return stored
     guard = skip_reason(board)
     if guard:
         logger.info("Continuity plan: %s", guard)
